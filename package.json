@@ -1,0 +1,21 @@
+{
+  "name": "nightshift-scout",
+  "version": "1.0.0",
+  "description": "Scout agent for WeMakeDevs Night Shift project",
+  "type": "module",
+  "main": "src/agent.js",
+  "scripts": {
+    "test": "node --test",
+    "scout": "node src/cli.js",
+    "triage": "node src/triage-cli.js",
+    "fix": "node src/fix-cli.js"
+  },
+  "keywords": [
+    "github",
+    "maintenance",
+    "agent",
+    "scout"
+  ],
+  "author": "",
+  "license": "MIT"
+}

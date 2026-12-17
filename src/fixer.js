@@ -1,0 +1,224 @@
+import { logEvent } from './agent.js';
+import { scoutRepository } from './agent.js';
+import { triageScoutResult } from './triager.js';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+const RISKY_COMMANDS = ['deploy', 'publish', 'release', 'migrate', 'seed', 'reset', 'delete', 'clean'];
+
+function findReplacement(missingCmd, scriptKeys) {
+  const singular = missingCmd.replace(/s$/, '');
+  const plural = missingCmd + 's';
+  
+  const exactMatches = scriptKeys.filter(k => k === missingCmd);
+  if (exactMatches.length === 1) return exactMatches[0];
+  
+  const singularMatches = scriptKeys.filter(k => k === singular);
+  if (singularMatches.length === 1) return singularMatches[0];
+  
+  const pluralMatches = scriptKeys.filter(k => k === plural);
+  if (pluralMatches.length === 1) return pluralMatches[0];
+  
+  return null;
+}
+
+function isValidRepositoryPath(repoPath) {
+  if (!repoPath) return false;
+  const resolved = path.resolve(repoPath);
+  const currentRoot = path.resolve('.');
+  return resolved !== currentRoot;
+}
+
+function createChange(taskId, file, from, to, applied = false) {
+  return { taskId, file, from, to, applied };
+}
+
+export async function fixRepository(repositoryPath, apply = false) {
+  if (!isValidRepositoryPath(repositoryPath)) {
+    const result = {
+      agent: 'fixer',
+      status: 'failed',
+      mode: apply ? 'apply' : 'dry_run',
+      repositoryPath: repositoryPath || '',
+      changes: [],
+      skipped: [],
+      summary: { planned: 0, applied: 0, skipped: 0 },
+      error: 'Invalid repositoryPath: must be a valid subdirectory, not the project root.'
+    };
+    try { await logEvent('FIXER_FAILED', { repositoryPath, error: result.error }); } catch {}
+    return result;
+  }
+  
+  let scoutResult;
+  try {
+    scoutResult = await scoutRepository(repositoryPath);
+  } catch (err) {
+    const result = {
+      agent: 'fixer',
+      status: 'failed',
+      mode: apply ? 'apply' : 'dry_run',
+      repositoryPath,
+      changes: [],
+      skipped: [],
+      summary: { planned: 0, applied: 0, skipped: 0 },
+      error: `Scout failed: ${err.message}`
+    };
+    try { await logEvent('FIXER_FAILED', { repositoryPath, error: result.error }); } catch {}
+    return result;
+  }
+  
+  const triageResult = triageScoutResult(scoutResult);
+  
+  if (triageResult.status === 'failed') {
+    const result = {
+      agent: 'fixer',
+      status: 'failed',
+      mode: apply ? 'apply' : 'dry_run',
+      repositoryPath,
+      changes: [],
+      skipped: [],
+      summary: { planned: 0, applied: 0, skipped: 0 },
+      error: triageResult.error
+    };
+    try { await logEvent('FIXER_FAILED', { repositoryPath, error: result.error }); } catch {}
+    return result;
+  }
+  
+  if (triageResult.status === 'no_action' || triageResult.tasks.length === 0) {
+    const result = {
+      agent: 'fixer',
+      status: 'no_action',
+      mode: apply ? 'apply' : 'dry_run',
+      repositoryPath,
+      changes: [],
+      skipped: [],
+      summary: { planned: 0, applied: 0, skipped: 0 }
+    };
+    try { await logEvent('FIXER_COMPLETED', { repositoryPath, ...result.summary }); } catch {}
+    return result;
+  }
+  
+  const changes = [];
+  const skipped = [];
+  let planned = 0;
+  let appliedCount = 0;
+  
+  const readmePath = path.join(repositoryPath, 'README.md');
+  let readmeContent;
+  try {
+    readmeContent = await fs.readFile(readmePath, 'utf8');
+  } catch (err) {
+    const result = {
+      agent: 'fixer',
+      status: 'failed',
+      mode: apply ? 'apply' : 'dry_run',
+      repositoryPath,
+      changes: [],
+      skipped: [],
+      summary: { planned: 0, applied: 0, skipped: 0 },
+      error: 'README.md not found in repository.'
+    };
+    try { await logEvent('FIXER_FAILED', { repositoryPath, error: result.error }); } catch {}
+    return result;
+  }
+  
+  let newReadmeContent = readmeContent;
+  
+  for (const task of triageResult.tasks) {
+    if (task.decision === 'safe_auto_fix' && !task.requiresHumanApproval) {
+      if (RISKY_COMMANDS.includes(task.command)) {
+        skipped.push({
+          taskId: task.id,
+          command: task.command,
+          decision: task.decision,
+          reason: `Command '${task.command}' is a risky operation. Fixer never fixes risky commands.`
+        });
+        continue;
+      }
+      
+      const replacement = findReplacement(task.command, scoutResult.scriptKeys);
+      if (!replacement) {
+        skipped.push({
+          taskId: task.id,
+          command: task.command,
+          decision: task.decision,
+          reason: 'No clear matching script found in package.json.'
+        });
+        continue;
+      }
+      
+      const fromPattern = `npm run ${task.command}`;
+      const toPattern = `npm run ${replacement}`;
+      
+      if (!newReadmeContent.includes(fromPattern)) {
+        skipped.push({
+          taskId: task.id,
+          command: task.command,
+          decision: task.decision,
+          reason: `Pattern '${fromPattern}' not found in README.md.`
+        });
+        continue;
+      }
+      
+      const change = createChange(task.id, 'README.md', fromPattern, toPattern);
+      changes.push(change);
+      planned++;
+      
+      if (apply) {
+        newReadmeContent = newReadmeContent.replaceAll(fromPattern, toPattern);
+        change.applied = true;
+        appliedCount++;
+      }
+    } else {
+      skipped.push({
+        taskId: task.id,
+        command: task.command,
+        decision: task.decision,
+        reason: task.decision === 'needs_human' 
+          ? 'Human approval is required, so Fixer made no change.'
+          : 'Task is not safe_auto_fix.'
+      });
+    }
+  }
+  
+  if (apply && appliedCount > 0) {
+    try {
+      await fs.writeFile(readmePath, newReadmeContent, 'utf8');
+    } catch (err) {
+      const result = {
+        agent: 'fixer',
+        status: 'failed',
+        mode: 'apply',
+        repositoryPath,
+        changes,
+        skipped,
+        summary: { planned, applied: 0, skipped: skipped.length },
+        error: `Failed to write README.md: ${err.message}`
+      };
+      try { await logEvent('FIXER_FAILED', { repositoryPath, error: result.error }); } catch {}
+      return result;
+    }
+  }
+  
+  const status = apply ? (planned > 0 ? 'completed' : 'no_action') : (skipped.length > 0 && planned === 0 ? 'awaiting_human' : 'dry_run');
+  const mode = apply ? 'apply' : 'dry_run';
+  
+  const result = {
+    agent: 'fixer',
+    status,
+    mode,
+    repositoryPath,
+    changes,
+    skipped,
+    summary: { planned, applied: apply ? appliedCount : 0, skipped: skipped.length }
+  };
+  
+  try {
+    await logEvent(status === 'awaiting_human' ? 'FIXER_AWAITING_HUMAN' : 
+                   status === 'completed' ? 'FIXER_COMPLETED' : 
+                   status === 'dry_run' ? 'FIXER_DRY_RUN' : 'FIXER_NO_ACTION',
+      { repositoryPath, ...result.summary });
+  } catch {}
+  
+  return result;
+}
