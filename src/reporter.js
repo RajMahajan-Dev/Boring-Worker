@@ -50,14 +50,16 @@ function generateNextAction(verifierStatus, triageResult, fixResult, repositoryP
   return 'Fix the reported error, then run Reporter again.';
 }
 
-function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierResult) {
+function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierResult, mode = 'dry-run', timeline = null) {
   const status = verifierResult.status;
   const headline = generateHeadline(status, triageResult, fixResult);
   const nextAction = generateNextAction(status, triageResult, fixResult, repoPath);
   
   let md = `# Night Shift Report\n\n`;
   md += `Repository: ${repoPath}\n`;
-  md += `Status: ${status}\n\n`;
+  md += `Status: ${status}\n`;
+  md += `Mode: ${mode}\n`;
+  md += `Applied changes: ${fixResult.summary.applied}\n\n`;
   md += `## Headline\n${headline}\n\n`;
   
   md += `## What Scout found\n`;
@@ -79,12 +81,13 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
   md += `\n`;
   
   md += `## Fixer action\n`;
-  md += `- Mode: dry-run\n`;
+  md += `- Mode: ${mode === 'apply-safe' ? 'apply' : 'dry-run'}\n`;
   md += `- Planned changes: ${fixResult.summary.planned}\n`;
   md += `- Applied changes: ${fixResult.summary.applied}\n\n`;
   if (fixResult.changes && fixResult.changes.length > 0) {
     for (const change of fixResult.changes) {
-      md += `- ${change.file}: ${change.from} -> ${change.to} (planned, not applied)\n`;
+      const tag = change.applied ? 'applied' : 'planned, not applied';
+      md += `- ${change.file}: ${change.from} -> ${change.to} (${tag})\n`;
     }
   }
   if (fixResult.skipped && fixResult.skipped.length > 0) {
@@ -99,7 +102,17 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
   md += `- README commands exist: ${verifierResult.checks.readmeCommandsExist ? 'yes' : 'no'}\n`;
   md += `- Safe fix pending: ${verifierResult.checks.safeFixPending ? 'yes' : 'no'}\n`;
   md += `- Human decision required: ${verifierResult.checks.humanDecisionRequired ? 'yes' : 'no'}\n`;
-  md += `- Tests: not run\n\n`;
+  md += `- Tests: ${verifierResult.checks.tests && verifierResult.checks.tests.status !== 'not_run' ? verifierResult.checks.tests.status : 'not run'}\n\n`;
+  
+  if (timeline && Array.isArray(timeline) && timeline.length > 0) {
+    md += `## Agent timeline\n`;
+    let i = 1;
+    for (const entry of timeline) {
+      md += `${i}. ${entry.agent.charAt(0).toUpperCase() + entry.agent.slice(1)} - ${entry.status} - ${entry.summary}\n`;
+      i++;
+    }
+    md += `\n`;
+  }
   
   md += `## Next action\n${nextAction}\n\n`;
   
@@ -111,7 +124,7 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
   return md;
 }
 
-export async function generateReport(repositoryPath, jsonOutput = false) {
+export async function generateReport(repositoryPath, jsonOutput = false, precomputed = null, mode = 'dry-run') {
   if (!isValidRepositoryPath(repositoryPath)) {
     const errorResult = {
       agent: 'reporter',
@@ -126,7 +139,7 @@ export async function generateReport(repositoryPath, jsonOutput = false) {
         plannedChanges: 0,
         appliedChanges: 0
       },
-      markdown: `# Night Shift Report\n\nRepository: ${repositoryPath || ''}\nStatus: failed\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
+      markdown: `# Night Shift Report\n\nRepository: ${repositoryPath || ''}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
       error: 'Invalid repositoryPath: must be a valid subdirectory, not the project root.'
     };
     try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
@@ -134,76 +147,84 @@ export async function generateReport(repositoryPath, jsonOutput = false) {
   }
   
   let scoutResult, triageResult, fixResult, verifierResult;
+  let timeline = precomputed?.timeline || null;
   
-  try {
-    scoutResult = await scoutRepository(repositoryPath);
-  } catch (err) {
-    const errorResult = {
-      agent: 'reporter',
-      status: 'failed',
-      repositoryPath,
-      headline: 'Night Shift could not complete verification.',
-      nextAction: 'Fix the reported error, then run Reporter again.',
-      summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
-      markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${err.message}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
-      error: `Scout failed: ${err.message}`
-    };
-    try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
-    return errorResult;
+  if (precomputed) {
+    scoutResult = precomputed.scoutResult;
+    triageResult = precomputed.triageResult;
+    fixResult = precomputed.fixResult;
+    verifierResult = precomputed.verifierResult;
+  } else {
+    try {
+      scoutResult = await scoutRepository(repositoryPath);
+    } catch (err) {
+      const errorResult = {
+        agent: 'reporter',
+        status: 'failed',
+        repositoryPath,
+        headline: 'Night Shift could not complete verification.',
+        nextAction: 'Fix the reported error, then run Reporter again.',
+        summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
+        markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${err.message}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
+        error: `Scout failed: ${err.message}`
+      };
+      try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
+      return errorResult;
+    }
+    
+    triageResult = triageScoutResult(scoutResult);
+    
+    if (triageResult.status === 'failed') {
+      const errorResult = {
+        agent: 'reporter',
+        status: 'failed',
+        repositoryPath,
+        headline: 'Night Shift could not complete verification.',
+        nextAction: 'Fix the reported error, then run Reporter again.',
+        summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
+        markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${triageResult.error}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
+        error: triageResult.error
+      };
+      try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
+      return errorResult;
+    }
+    
+    fixResult = await fixRepository(repositoryPath, false);
+    
+    if (fixResult.status === 'failed') {
+      const errorResult = {
+        agent: 'reporter',
+        status: 'failed',
+        repositoryPath,
+        headline: 'Night Shift could not complete verification.',
+        nextAction: 'Fix the reported error, then run Reporter again.',
+        summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
+        markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${fixResult.error}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
+        error: fixResult.error
+      };
+      try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
+      return errorResult;
+    }
+    
+    verifierResult = await verifyRepository(repositoryPath, false);
+    
+    if (verifierResult.status === 'failed' && verifierResult.error) {
+      const errorResult = {
+        agent: 'reporter',
+        status: 'failed',
+        repositoryPath,
+        headline: 'Night Shift could not complete verification.',
+        nextAction: 'Fix the reported error, then run Reporter again.',
+        summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
+        markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${verifierResult.error}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
+        error: verifierResult.error
+      };
+      try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
+      return errorResult;
+    }
   }
   
-  triageResult = triageScoutResult(scoutResult);
-  
-  if (triageResult.status === 'failed') {
-    const errorResult = {
-      agent: 'reporter',
-      status: 'failed',
-      repositoryPath,
-      headline: 'Night Shift could not complete verification.',
-      nextAction: 'Fix the reported error, then run Reporter again.',
-      summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
-      markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${triageResult.error}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
-      error: triageResult.error
-    };
-    try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
-    return errorResult;
-  }
-  
-  fixResult = await fixRepository(repositoryPath, false);
-  
-  if (fixResult.status === 'failed') {
-    const errorResult = {
-      agent: 'reporter',
-      status: 'failed',
-      repositoryPath,
-      headline: 'Night Shift could not complete verification.',
-      nextAction: 'Fix the reported error, then run Reporter again.',
-      summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
-      markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${fixResult.error}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
-      error: fixResult.error
-    };
-    try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
-    return errorResult;
-  }
-  
-  verifierResult = await verifyRepository(repositoryPath, false);
-  
-  if (verifierResult.status === 'failed' && verifierResult.error) {
-    const errorResult = {
-      agent: 'reporter',
-      status: 'failed',
-      repositoryPath,
-      headline: 'Night Shift could not complete verification.',
-      nextAction: 'Fix the reported error, then run Reporter again.',
-      summary: { missingCommands: [], safeAutoFix: 0, needsHuman: 0, plannedChanges: 0, appliedChanges: 0 },
-      markdown: `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${verifierResult.error}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
-      error: verifierResult.error
-    };
-    try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
-    return errorResult;
-  }
-  
-  const markdown = buildMarkdown(repositoryPath, scoutResult, triageResult, fixResult, verifierResult);
+  const markdown = buildMarkdown(repositoryPath, scoutResult, triageResult, fixResult, verifierResult, mode, timeline);
   
   const summary = {
     missingCommands: scoutResult.missing || [],

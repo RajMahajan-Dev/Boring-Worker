@@ -1,6 +1,6 @@
-# WeMakeDevs Night Shift - Scout, Triager, Fixer, Verifier & Reporter Agents
+# WeMakeDevs Night Shift - Scout, Triager, Fixer, Verifier, Reporter & Pipeline
 
-This project contains the Scout, Triager, Fixer, Verifier, and Reporter agents for the WeMakeDevs Night Shift automated repository maintenance system.
+This project contains the Scout, Triager, Fixer, Verifier, Reporter, and Night Shift pipeline for the WeMakeDevs Night Shift automated repository maintenance system.
 
 ## Project Root Commands
 
@@ -12,6 +12,9 @@ This project contains the Scout, Triager, Fixer, Verifier, and Reporter agents f
 - `npm run verify -- <dir>` — Verify a target repository (e.g., `npm run verify -- examples/sample-service`)
 - `npm run report -- <dir>` — Generate Markdown report (e.g., `npm run report -- examples/sample-service`)
 - `npm run report -- <dir> --json` — Generate JSON report (e.g., `npm run report -- examples/typo-service --json`)
+- `npm run nightshift -- <dir>` — Run full pipeline: Scout → Triager → Fixer → Verifier → Reporter (e.g., `npm run nightshift -- examples/sample-service`)
+- `npm run nightshift -- <dir> --json` — Pipeline with JSON output (e.g., `npm run nightshift -- examples/typo-service --json`)
+- `npm run nightshift -- <dir> --out <path.md>` — Pipeline with report file (e.g., `npm run nightshift -- examples/sample-service --out reports/sample-service-report.md`)
 
 ## Sample Target Repositories
 

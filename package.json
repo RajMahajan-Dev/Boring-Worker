@@ -10,7 +10,8 @@
     "triage": "node src/triage-cli.js",
     "fix": "node src/fix-cli.js",
     "verify": "node src/verify-cli.js",
-    "report": "node src/report-cli.js"
+    "report": "node src/report-cli.js",
+    "nightshift": "node src/nightshift-cli.js"
   },
   "keywords": [
     "github",
