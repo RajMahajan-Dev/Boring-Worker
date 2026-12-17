@@ -1,6 +1,6 @@
-# WeMakeDevs Night Shift - Scout, Triager & Fixer Agents
+# WeMakeDevs Night Shift - Scout, Triager, Fixer & Verifier Agents
 
-This project contains the Scout, Triager, and Fixer agents for the WeMakeDevs Night Shift automated repository maintenance system.
+This project contains the Scout, Triager, Fixer, and Verifier agents for the WeMakeDevs Night Shift automated repository maintenance system.
 
 ## Project Root Commands
 
@@ -9,6 +9,7 @@ This project contains the Scout, Triager, and Fixer agents for the WeMakeDevs Ni
 - `npm run triage -- <dir>` — Triage missing npm scripts from Scout output (e.g., `npm run triage -- examples/sample-service`)
 - `npm run fix -- <dir>` — Dry-run: plan safe README typo fixes (e.g., `npm run fix -- examples/typo-service`)
 - `npm run fix -- <dir> --apply` — Apply safe README typo fixes (e.g., `npm run fix -- <temp-copy> --apply`)
+- `npm run verify -- <dir>` — Verify a target repository (e.g., `npm run verify -- examples/sample-service`)
 
 ## Sample Target Repositories
 

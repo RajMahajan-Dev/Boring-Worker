@@ -8,7 +8,8 @@
     "test": "node --test",
     "scout": "node src/cli.js",
     "triage": "node src/triage-cli.js",
-    "fix": "node src/fix-cli.js"
+    "fix": "node src/fix-cli.js",
+    "verify": "node src/verify-cli.js"
   },
   "keywords": [
     "github",
