@@ -27,7 +27,9 @@ async function runNpmTest(repoPath) {
   }
   
   return new Promise((resolve) => {
-    const child = spawn('npm', ['test'], {
+    // Hard-coded 'npm test' command string with shell: true and no arguments array
+    // is safe from DEP0190 and required on Windows where npm is a batch/cmd wrapper.
+    const child = spawn('npm test', {
       cwd: repoPath,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: true

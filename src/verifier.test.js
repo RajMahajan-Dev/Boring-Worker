@@ -152,6 +152,21 @@ test('verifyRepository: with --run-tests and passing test, tests.status is passe
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
+test('verifyRepository: with --run-tests and path containing spaces, tests.status is passed', async () => {
+  const parentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'verifier test space-'));
+  const tempDir = path.join(parentDir, 'sub dir with spaces');
+  await fs.mkdir(tempDir, { recursive: true });
+  await fs.writeFile(path.join(tempDir, 'README.md'), 'Use npm run test.');
+  await fs.writeFile(path.join(tempDir, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+  
+  const result = await verifyRepository(tempDir, true);
+  
+  assert.strictEqual(result.checks.tests.status, 'passed');
+  assert.strictEqual(result.checks.tests.exitCode, 0);
+  
+  await fs.rm(parentDir, { recursive: true, force: true });
+});
+
 test('verifyRepository: with --run-tests and failing test, status is failed', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run test.',
