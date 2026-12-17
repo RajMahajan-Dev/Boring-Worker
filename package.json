@@ -9,7 +9,8 @@
     "scout": "node src/cli.js",
     "triage": "node src/triage-cli.js",
     "fix": "node src/fix-cli.js",
-    "verify": "node src/verify-cli.js"
+    "verify": "node src/verify-cli.js",
+    "report": "node src/report-cli.js"
   },
   "keywords": [
     "github",
