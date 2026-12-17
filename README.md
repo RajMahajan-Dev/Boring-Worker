@@ -1,6 +1,6 @@
-# WeMakeDevs Night Shift - Scout, Triager, Fixer, Verifier, Reporter & Pipeline
+# WeMakeDevs Night Shift - Scout, Triager, Fixer, Verifier, Reporter, Pipeline & Dashboard
 
-This project contains the Scout, Triager, Fixer, Verifier, Reporter, and Night Shift pipeline for the WeMakeDevs Night Shift automated repository maintenance system.
+This project contains the Scout, Triager, Fixer, Verifier, Reporter, Night Shift pipeline, and animated dashboard for the WeMakeDevs Night Shift automated repository maintenance system.
 
 ## Project Root Commands
 
@@ -15,6 +15,32 @@ This project contains the Scout, Triager, Fixer, Verifier, Reporter, and Night S
 - `npm run nightshift -- <dir>` — Run full pipeline: Scout → Triager → Fixer → Verifier → Reporter (e.g., `npm run nightshift -- examples/sample-service`)
 - `npm run nightshift -- <dir> --json` — Pipeline with JSON output (e.g., `npm run nightshift -- examples/typo-service --json`)
 - `npm run nightshift -- <dir> --out <path.md>` — Pipeline with report file (e.g., `npm run nightshift -- examples/sample-service --out reports/sample-service-report.md`)
+- `npm run dashboard:build` — Build the React dashboard
+- `npm run dashboard` — Start the local dashboard server (http://127.0.0.1:4173)
+- `npm run dashboard:dev` — Start Vite dev server with API proxy
+
+## Dashboard
+
+The dashboard is built with React + Vite and uses [React Bits](https://reactbits.dev) components:
+- **AgentRelay** — Live routing diagram with moving pulse
+- **SignalOrb** — Audio/thinking orb (thinking → speaking → idle)
+- **AgentGate** — Human decision gate for needs_human items
+- **AnimatedList** — Live logs and run history
+- **StatusMark** — Animated status badges
+- **ThoughtLine** — Live working trace with timer
+- **SpotlightCard** — Polished dashboard panels
+
+### Dashboard Usage
+
+1. `npm run dashboard:build` — Build the React dashboard
+2. `npm run dashboard` — Start the local dashboard server
+3. Open http://127.0.0.1:4173
+4. Choose a sample repository (examples/sample-service or examples/typo-service)
+5. Click **Run Night Shift**
+6. Watch the live communication paths and logs
+7. Click **Play Audio** to hear the spoken summary
+
+> **Note:** Dashboard runs are dry-run only. Audio uses browser speechSynthesis (no API key). Recording a human decision does not edit the repository yet.
 
 ## Sample Target Repositories
 
