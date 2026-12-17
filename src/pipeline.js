@@ -5,12 +5,91 @@ import { verifyRepository } from './verifier.js';
 import { generateReport } from './reporter.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 
 function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = path.resolve(repoPath);
   const currentRoot = path.resolve('.');
   return resolved !== currentRoot;
+}
+
+function generateRunId() {
+  return crypto.randomBytes(12).toString('hex');
+}
+
+function getLogFilePath() {
+  const date = new Date().toISOString().split('T')[0];
+  return path.join('logs', `nightshift-${date}.jsonl`);
+}
+
+async function writeLogEntry(logEntry, logFilePath) {
+  try {
+    await fs.mkdir(path.dirname(logFilePath), { recursive: true });
+    await fs.appendFile(logFilePath, JSON.stringify(logEntry) + '\n', 'utf8');
+    return null;
+  } catch (err) {
+    return `Failed to write log: ${err.message}`;
+  }
+}
+
+function createLogEntry(runId, event, agent, status, repositoryPath, mode, durationMs, summary, error = null) {
+  return {
+    timestamp: new Date().toISOString(),
+    runId,
+    event,
+    agent,
+    status,
+    repositoryPath,
+    mode,
+    durationMs,
+    summary,
+    error
+  };
+}
+
+function generateSpokenSummary(result) {
+  const { status, summary, missingCommands, mode } = result;
+  const missing = Array.isArray(missingCommands) ? missingCommands : [];
+  const missingCount = missing.length;
+  const missingText = missingCount === 1 ? `one missing command, ${missing[0]}` : 
+    missingCount > 1 ? `${missingCount} missing commands` : 'no missing commands';
+  
+  let spoken = `Night Shift finished with status ${status}. `;
+  
+  if (missingCount > 0) {
+    spoken += `Scout found ${missingText}. `;
+  } else {
+    spoken += 'All commands match. ';
+  }
+  
+  const applied = summary?.appliedChanges || 0;
+  const planned = summary?.plannedChanges || 0;
+  const needsHuman = summary?.needsHuman || 0;
+  
+  if (status === 'passed') {
+    spoken += 'No files were changed. Everything is clean.';
+  } else if (status === 'fix_pending') {
+    if (applied > 0) {
+      spoken += `Fixer applied ${applied} safe correction${applied > 1 ? 's' : ''}. `;
+    } else {
+      spoken += `Fixer planned ${planned} safe correction${planned > 1 ? 's' : ''} but did not apply it${planned > 1 ? 's' : ''}. `;
+    }
+    spoken += 'Review the change before applying.';
+  } else if (status === 'blocked') {
+    if (needsHuman > 0) {
+      const humanCommands = missing.filter(c => 
+        result.results?.triager?.tasks?.some(t => t.command === c && t.decision === 'needs_human')
+      );
+      spoken += `A human must decide what ${humanCommands.join(', ')} should do before this repository can be fixed safely.`;
+    } else {
+      spoken += 'A human decision is required.';
+    }
+  } else {
+    spoken += 'Run failed. Fix the error and try again.';
+  }
+  
+  return spoken.trim();
 }
 
 function validateOutPath(outPath) {
@@ -28,7 +107,9 @@ function validateOutPath(outPath) {
 }
 
 export async function runPipeline(repositoryPath, options = {}) {
-  const { applySafe = false, runTests = false } = options;
+  const { applySafe = false, runTests = false, out = null } = options;
+  const runId = generateRunId();
+  const logFilePath = getLogFilePath();
   const startedAt = new Date().toISOString();
   const startTime = Date.now();
   
@@ -39,10 +120,14 @@ export async function runPipeline(repositoryPath, options = {}) {
   const timeline = [];
   const mode = applySafe ? 'apply-safe' : 'dry-run';
   
+  // Log run_started
+  await writeLogEntry(createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.'), logFilePath);
+  
   // 1. Scout
   const scoutStart = new Date().toISOString();
   const scoutStartTime = Date.now();
   let scoutResult;
+  await writeLogEntry(createLogEntry(runId, 'agent_started', 'scout', 'started', repositoryPath, mode, null, 'Scout started.'), logFilePath);
   try {
     scoutResult = await scoutRepository(repositoryPath);
     const scoutEndTime = Date.now();
@@ -56,6 +141,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: scoutEndTime - scoutStartTime,
       summary: missingStr
     });
+    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'scout', 'completed', repositoryPath, mode, scoutEndTime - scoutStartTime, missingStr), logFilePath);
   } catch (err) {
     const scoutEndTime = Date.now();
     timeline.push({
@@ -66,13 +152,15 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: scoutEndTime - scoutStartTime,
       summary: `Scout failed: ${err.message}`
     });
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message);
+    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'scout', 'failed', repositoryPath, mode, scoutEndTime - scoutStartTime, `Scout failed: ${err.message}`, err.message), logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
   // 2. Triager
   const triageStart = new Date().toISOString();
   const triageStartTime = Date.now();
   let triageResult;
+  await writeLogEntry(createLogEntry(runId, 'agent_started', 'triager', 'started', repositoryPath, mode, null, 'Triager started.'), logFilePath);
   try {
     triageResult = triageScoutResult(scoutResult);
     const triageEndTime = Date.now();
@@ -86,6 +174,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: triageEndTime - triageStartTime,
       summary: `${safeFix} safe auto-fix, ${needsHum} needs human.`
     });
+    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'triager', 'completed', repositoryPath, mode, triageEndTime - triageStartTime, `${safeFix} safe auto-fix, ${needsHum} needs human.`), logFilePath);
   } catch (err) {
     const triageEndTime = Date.now();
     timeline.push({
@@ -96,13 +185,15 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: triageEndTime - triageStartTime,
       summary: `Triager failed: ${err.message}`
     });
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message);
+    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'triager', 'failed', repositoryPath, mode, triageEndTime - triageStartTime, `Triager failed: ${err.message}`, err.message), logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
   // 3. Fixer
   const fixStart = new Date().toISOString();
   const fixStartTime = Date.now();
   let fixResult;
+  await writeLogEntry(createLogEntry(runId, 'agent_started', 'fixer', 'started', repositoryPath, mode, null, 'Fixer started.'), logFilePath);
   try {
     fixResult = await fixRepository(repositoryPath, applySafe);
     const fixEndTime = Date.now();
@@ -116,6 +207,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: fixEndTime - fixStartTime,
       summary: fixSummary
     });
+    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'fixer', 'completed', repositoryPath, mode, fixEndTime - fixStartTime, fixSummary), logFilePath);
   } catch (err) {
     const fixEndTime = Date.now();
     timeline.push({
@@ -126,13 +218,15 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: fixEndTime - fixStartTime,
       summary: `Fixer failed: ${err.message}`
     });
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message);
+    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'fixer', 'failed', repositoryPath, mode, fixEndTime - fixStartTime, `Fixer failed: ${err.message}`, err.message), logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
   // 4. Verifier
   const verifierStart = new Date().toISOString();
   const verifierStartTime = Date.now();
   let verifierResult;
+  await writeLogEntry(createLogEntry(runId, 'agent_started', 'verifier', 'started', repositoryPath, mode, null, 'Verifier started.'), logFilePath);
   try {
     verifierResult = await verifyRepository(repositoryPath, runTests);
     const verifierEndTime = Date.now();
@@ -150,6 +244,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: verifierEndTime - verifierStartTime,
       summary: verifierSummary
     });
+    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'verifier', verifierResult.status === 'failed' ? 'failed' : 'completed', repositoryPath, mode, verifierEndTime - verifierStartTime, verifierSummary), logFilePath);
   } catch (err) {
     const verifierEndTime = Date.now();
     timeline.push({
@@ -160,13 +255,15 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: verifierEndTime - verifierStartTime,
       summary: `Verifier failed: ${err.message}`
     });
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message);
+    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'verifier', 'failed', repositoryPath, mode, verifierEndTime - verifierStartTime, `Verifier failed: ${err.message}`, err.message), logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
   // 5. Reporter
   const reporterStart = new Date().toISOString();
   const reporterStartTime = Date.now();
   let reportResult;
+  await writeLogEntry(createLogEntry(runId, 'agent_started', 'reporter', 'started', repositoryPath, mode, null, 'Reporter started.'), logFilePath);
   try {
     const precomputed = {
       scoutResult,
@@ -185,6 +282,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: reporterEndTime - reporterStartTime,
       summary: 'Report generated.'
     });
+    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'reporter', 'completed', repositoryPath, mode, reporterEndTime - reporterStartTime, 'Report generated.'), logFilePath);
   } catch (err) {
     const reporterEndTime = Date.now();
     timeline.push({
@@ -195,7 +293,8 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: reporterEndTime - reporterStartTime,
       summary: `Reporter failed: ${err.message}`
     });
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message);
+    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'reporter', 'failed', repositoryPath, mode, reporterEndTime - reporterStartTime, `Reporter failed: ${err.message}`, err.message), logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
   const finishedAt = new Date().toISOString();
@@ -203,12 +302,48 @@ export async function runPipeline(repositoryPath, options = {}) {
   const status = verifierResult.status;
   
   let reportPath = null;
+  let logError = null;
   if (options.out) {
     const resolvedOut = validateOutPath(options.out);
     await fs.mkdir(path.dirname(resolvedOut), { recursive: true });
     await fs.writeFile(resolvedOut, reportResult.markdown, 'utf8');
     reportPath = options.out;
   }
+  
+  // Log run_completed
+  const runCompletedEntry = createLogEntry(runId, 'run_completed', null, status, repositoryPath, mode, durationMs, `Pipeline ${status}.`);
+  logError = await writeLogEntry(runCompletedEntry, logFilePath);
+  
+  // Generate spoken summary
+  const fullResult = {
+    status,
+    missingCommands: scoutResult.missing || [],
+    summary: {
+      safeAutoFix: triageResult.summary.safeAutoFix || 0,
+      needsHuman: triageResult.summary.needsHuman || 0,
+      plannedChanges: fixResult.summary.planned || 0,
+      appliedChanges: fixResult.summary.applied || 0
+    },
+    mode,
+    results: {
+      triager: triageResult,
+      fixer: fixResult
+    }
+  };
+  const spokenSummary = generateSpokenSummary(fullResult);
+  
+  // Update markdown with run info and spoken summary
+  let finalMarkdown = reportResult.markdown;
+  finalMarkdown = finalMarkdown.replace(
+    `Repository: ${repositoryPath}\nStatus: ${status}\nMode: ${mode}\nApplied changes: ${fixResult.summary.applied}`,
+    `Repository: ${repositoryPath}\nStatus: ${status}\nMode: ${mode}\nRun ID: ${runId}\nLog: ${logFilePath}\nApplied changes: ${fixResult.summary.applied}`
+  );
+  
+  // Add spoken summary section before Safety
+  finalMarkdown = finalMarkdown.replace(
+    `## Safety`,
+    `## Spoken summary\n${spokenSummary}\n\n## Safety`
+  );
   
   return {
     agent: 'nightshift',
@@ -218,6 +353,9 @@ export async function runPipeline(repositoryPath, options = {}) {
     startedAt,
     finishedAt,
     durationMs,
+    runId,
+    logPath: logFilePath,
+    spokenSummary,
     timeline,
     results: {
       scout: scoutResult,
@@ -234,14 +372,35 @@ export async function runPipeline(repositoryPath, options = {}) {
       appliedChanges: fixResult.summary.applied || 0
     },
     reportPath,
-    markdown: reportResult.markdown
+    logError,
+    markdown: finalMarkdown
   };
 }
 
-function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, errorMsg) {
+function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, errorMsg, runId, logFilePath) {
   const finishedAt = new Date().toISOString();
   const durationMs = Date.now() - startTime;
   const markdown = `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${errorMsg}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`;
+  
+  const fullResult = {
+    status: 'failed',
+    summary: {
+      missingCommands: [],
+      safeAutoFix: 0,
+      needsHuman: 0,
+      plannedChanges: 0,
+      appliedChanges: 0
+    },
+    mode,
+    results: {}
+  };
+  const spokenSummary = generateSpokenSummary(fullResult);
+  
+  // Log run_failed
+  if (runId && logFilePath) {
+    const runFailedEntry = createLogEntry(runId, 'run_failed', null, 'failed', repositoryPath, mode, durationMs, 'Pipeline failed.', errorMsg);
+    writeLogEntry(runFailedEntry, logFilePath);
+  }
   
   return {
     agent: 'nightshift',
@@ -251,6 +410,9 @@ function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline,
     startedAt,
     finishedAt,
     durationMs,
+    runId,
+    logPath: logFilePath,
+    spokenSummary,
     timeline,
     results: {},
     summary: {
@@ -261,6 +423,7 @@ function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline,
       appliedChanges: 0
     },
     reportPath: null,
+    logError: null,
     markdown,
     error: errorMsg
   };
