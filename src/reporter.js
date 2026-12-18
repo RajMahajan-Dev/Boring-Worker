@@ -9,7 +9,8 @@ function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = resolve(repoPath);
   const currentRoot = resolve('.');
-  return resolved !== currentRoot;
+  // Allow the project root (resolved === currentRoot) and subdirectories
+  return resolved.startsWith(currentRoot);
 }
 
 function formatList(items) {
@@ -140,7 +141,7 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
         appliedChanges: 0
       },
       markdown: `# Night Shift Report\n\nRepository: ${repositoryPath || ''}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`,
-      error: 'Invalid repositoryPath: must be a valid subdirectory, not the project root.'
+      error: 'Invalid repositoryPath: must be an existing directory within the project root.'
     };
     try { await logEvent('REPORTER_FAILED', { repositoryPath, error: errorResult.error }); } catch {}
     return errorResult;

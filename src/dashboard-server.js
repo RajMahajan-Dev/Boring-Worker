@@ -12,7 +12,7 @@ const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
 const app = express();
 app.use(express.json());
 
-const ALLOWED_REPOS = ['examples/sample-service', 'examples/typo-service'];
+const ALLOWED_REPOS = ['.', 'examples/sample-service', 'examples/typo-service'];
 
 function validateRepositoryPath(repoPath) {
   if (!ALLOWED_REPOS.includes(repoPath)) {
@@ -20,7 +20,7 @@ function validateRepositoryPath(repoPath) {
   }
   const resolved = path.resolve(PROJECT_ROOT, repoPath);
   const currentRoot = path.resolve(PROJECT_ROOT);
-  return resolved.startsWith(currentRoot) && resolved !== currentRoot;
+  return resolved.startsWith(currentRoot);
 }
 
 app.get('/api/health', (req, res) => {

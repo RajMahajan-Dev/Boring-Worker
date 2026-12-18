@@ -6,7 +6,7 @@ Five Omega agents — **Scout**, **Triager**, **Fixer**, **Verifier**, **Reporte
 
 - **Node.js 22.18+**
 - `npm install` — install root dependencies
-- `cd dashboard && npm install && npm run build` — build the React dashboard (optional, for UI)
+- `npm run dashboard:build` — build the React dashboard (optional, for UI)
 - **Ollama (optional):** `qwen2.5:3b` model. If `ollama` is not on PATH, use the Windows full path:
   `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`
 - **Ollama fallback:** When Ollama is not wired/on PATH, Omega falls back to deterministic echo responses. Do not claim Ollama powers the run unless verified.
@@ -16,10 +16,11 @@ Five Omega agents — **Scout**, **Triager**, **Fixer**, **Verifier**, **Reporte
 - `npm test` — Run all tests (73 passing)
 - `npm run dashboard:build` — Build the React dashboard
 - `npm run dashboard` — Start local dashboard server at http://127.0.0.1:4173
+- `npm run omega:run -- .` — Run Omega pipeline on the real project root (blocked: `build` needs_human)
 - `npm run omega:run -- examples/sample-service` — Run Omega pipeline on sample-service (needs_human demo command)
 - `npm run omega:run -- examples/typo-service` — Run Omega pipeline on typo-service (safe_auto_fix tests→test typo)
 - `npm run omega:resume -- <runId>` — Resume a previous run by runId (checkpoint/resume)
-- `node src/omega-cli.js launch examples/sample-service --interval 15 --duration 6` — 6-hour launch (do not run blindly; verify first)
+- `node src/omega-cli.js launch . --interval 15 --duration 6` — 6-hour launch on real repo root (verify first)
 
 ## Safety
 
@@ -32,6 +33,6 @@ Five Omega agents — **Scout**, **Triager**, **Fixer**, **Verifier**, **Reporte
 ## Submission Links
 
 - GitHub repo: https://github.com/RajMahajan-Dev/Boring-Worker
-- SonarQube Cloud: [pending]
+- SonarQube Cloud: https://sonarcloud.io/project/overview?id=RajMahajan-Dev_Boring-Worker (quality gate passed on main)
 - 6-hour log: [pending]
 - Demo video: [pending]

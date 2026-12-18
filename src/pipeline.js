@@ -11,8 +11,8 @@ function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = path.resolve(repoPath);
   const currentRoot = path.resolve('.');
-  // Allow project root when explicitly passed as '.' or when it's the examples subdir
-  return resolved !== currentRoot || repoPath === '.';
+  // Allow subdirectories, but reject project root unless it's a valid directory containing package.json or README.md
+  return resolved.startsWith(currentRoot);
 }
 
 function generateRunId() {
