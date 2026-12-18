@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert';
+import { initialRunState, reduceRunState, filterLogs } from './runState.js';
+
+test('initialState: no decision labels, orb idle, ThoughtLine ready', () => {
+  const state = initialRunState();
+  assert.strictEqual(state.status, 'idle');
+  assert.strictEqual(state.signalOrbState, 'idle');
+  assert.strictEqual(state.thoughtLineWorking, false);
+  assert.strictEqual(state.thoughtLineLabel, 'Ready to run');
+  assert.strictEqual(state.audioPlaying, false);
+  assert.strictEqual(state.decisionLabels['scout-triager'], null);
+  assert.strictEqual(state.decisionLabels['triager-fixer'], null);
+  assert.strictEqual(state.decisionLabels['triager-human'], null);
+});
+
+test('AGENT_STARTED: sets active agent index and orb thinking', () => {
+  let state = initialRunState();
+  state = reduceRunState(state, { type: 'START_RUN' });
+  assert.strictEqual(state.status, 'running');
+  assert.strictEqual(state.signalOrbState, 'thinking');
+
+  state = reduceRunState(state, { type: 'AGENT_STARTED', agent: 'triager' });
+  assert.strictEqual(state.activeAgentIndex, 1);
+});
+
+test('DECISION: accepted labels only correct connector', () => {
+  let state = initialRunState();
+  state = reduceRunState(state, { type: 'DECISION', from: 'triager', to: 'fixer', decision: 'accepted' });
+  assert.strictEqual(state.decisionLabels['triager-fixer'], 'accepted');
+  assert.strictEqual(state.decisionLabels['triager-human'], null);
+});
+
+test('DECISION: rerouted labels Triager -> Human Gate Rerouted', () => {
+  let state = initialRunState();
+  state = reduceRunState(state, { type: 'DECISION', from: 'triager', to: 'human', decision: 'rerouted' });
+  assert.strictEqual(state.decisionLabels['triager-human'], 'rerouted');
+});
+
+test('DECISION: rejected labels connector Rejected', () => {
+  let state = initialRunState();
+  state = reduceRunState(state, { type: 'DECISION', from: 'fixer', to: 'verifier', decision: 'rejected' });
+  assert.strictEqual(state.decisionLabels['fixer-verifier'], 'rejected');
+});
+
+test('PIPELINE_RESULT: blocked shows AgentGate and enables decisionPanel', () => {
+  let state = initialRunState();
+  const mockResult = {
+    status: 'blocked',
+    runId: 'test-run-123',
+    summary: { needsHuman: 1, missingCommands: ['demo'] }
+  };
+  state = reduceRunState(state, { type: 'PIPELINE_RESULT', result: mockResult });
+  assert.strictEqual(state.status, 'blocked');
+  assert.strictEqual(state.signalOrbState, 'idle');
+  assert.notStrictEqual(state.decisionPanel, null);
+  assert.strictEqual(state.decisionPanel.command, 'demo');
+});
+
+test('PIPELINE_RESULT: fix_pending status', () => {
+  let state = initialRunState();
+  const mockResult = {
+    status: 'fix_pending',
+    runId: 'test-run-456',
+    summary: { needsHuman: 0, missingCommands: ['tests'], plannedChanges: 1, appliedChanges: 0 }
+  };
+  state = reduceRunState(state, { type: 'PIPELINE_RESULT', result: mockResult });
+  assert.strictEqual(state.status, 'fix_pending');
+  assert.strictEqual(state.decisionPanel, null);
+});
+
+test('AUDIO state transitions', () => {
+  let state = initialRunState();
+  state = reduceRunState(state, { type: 'AUDIO_START' });
+  assert.strictEqual(state.audioPlaying, true);
+  assert.strictEqual(state.signalOrbState, 'speaking');
+
+  state = reduceRunState(state, { type: 'AUDIO_END' });
+  assert.strictEqual(state.audioPlaying, false);
+  assert.strictEqual(state.signalOrbState, 'idle');
+});
+
+test('filterLogs returns matching decision rows', () => {
+  const events = [
+    { id: 1, decision: 'accepted' },
+    { id: 2, decision: 'rerouted' },
+    { id: 3, decision: 'rejected' },
+    { id: 4, decision: 'accepted' }
+  ];
+  assert.strictEqual(filterLogs(events, 'all').length, 4);
+  assert.strictEqual(filterLogs(events, 'accepted').length, 2);
+  assert.strictEqual(filterLogs(events, 'rerouted').length, 1);
+  assert.strictEqual(filterLogs(events, 'rejected').length, 1);
+});

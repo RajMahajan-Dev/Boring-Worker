@@ -3,8 +3,12 @@ node_modules/
 logs/
 *.log
 .DS_Store
-reports/
+node_modules/
 dashboard/node_modules/
 dashboard/dist/
+logs/
+reports/
 runs/
 .omega/
+*.log
+.env
