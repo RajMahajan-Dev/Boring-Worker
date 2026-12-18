@@ -107,7 +107,7 @@ function validateOutPath(outPath) {
 }
 
 export async function runPipeline(repositoryPath, options = {}) {
-  const { applySafe = false, runTests = false, out = null } = options;
+  const { applySafe = false, runTests = false, out = null, onEvent = null } = options;
   const runId = generateRunId();
   const logFilePath = getLogFilePath();
   const startedAt = new Date().toISOString();
@@ -120,8 +120,19 @@ export async function runPipeline(repositoryPath, options = {}) {
   const timeline = [];
   const mode = applySafe ? 'apply-safe' : 'dry-run';
   
-  // Log run_started
-  await writeLogEntry(createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.'), logFilePath);
+  const emit = (eventData) => {
+    if (typeof onEvent === 'function') {
+      try {
+        onEvent(eventData);
+      } catch (e) {
+        // ignore listener errors
+      }
+    }
+  };
+
+  const startEntry = createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.');
+  await writeLogEntry(startEntry, logFilePath);
+  emit(startEntry);
   
   // 1. Scout
   const scoutStart = new Date().toISOString();

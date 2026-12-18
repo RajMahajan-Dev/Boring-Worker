@@ -14,7 +14,10 @@
     "nightshift": "node src/nightshift-cli.js",
     "dashboard:build": "cd dashboard && npm run build",
     "dashboard": "node src/dashboard-server.js",
-    "dashboard:dev": "cd dashboard && npm run dev"
+    "dashboard:dev": "cd dashboard && npm run dev",
+    "omega:run": "node src/omega-cli.js run",
+    "omega:resume": "node src/omega-cli.js resume",
+    "omega:launch": "node src/omega-cli.js launch"
   },
   "keywords": [
     "github",
@@ -25,6 +28,9 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "@future-agi/omega-core": "^1.5.0",
+    "@future-agi/omega-memory": "^1.5.0",
+    "@future-agi/omega-sdk": "^1.5.0",
     "express": "^5.3.0"
   }
 }
