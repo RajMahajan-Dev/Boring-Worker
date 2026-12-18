@@ -1,12 +1,12 @@
 import { createOmega, createAgentFlow, createProviderFromModel, defineTool, agent } from '@future-agi/omega-core';
-import { FileWorkflowRunStore, workflowRunRecord, nowIso } from '@future-agi/omega-core';
+import { workflowRunRecord, nowIso } from '@future-agi/omega-core';
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
 /**
  * Night Shift Omega Workflow
- * Uses real Omega createOmega, createAgentFlow, agent, and FileWorkflowRunStore
+ * Uses real Omega createOmega, createAgentFlow, agent
  */
 
 const scoutTool = defineTool({
@@ -97,6 +97,25 @@ const reporterTool = defineTool({
   }
 });
 
+async function saveCheckpoint(runId, results, checkpointDir = '.omega/checkpoints') {
+  await fs.mkdir(checkpointDir, { recursive: true });
+  const record = {
+    runId,
+    results,
+    timestamp: nowIso()
+  };
+  await fs.writeFile(path.join(checkpointDir, `run-${runId}.json`), JSON.stringify(record, null, 2));
+}
+
+async function loadCheckpoint(runId, checkpointDir = '.omega/checkpoints') {
+  try {
+    const content = await fs.readFile(path.join(checkpointDir, `run-${runId}.json`), 'utf-8');
+    return JSON.parse(content);
+  } catch {
+    return null;
+  }
+}
+
 export async function runNightShift(options = {}) {
   const { repositoryPath = '.', runId, dryRun = true, checkpointDir = '.omega/checkpoints', logDir = 'runs' } = options;
   const runIdValue = runId || `nightshift-${Date.now()}`;
@@ -130,14 +149,8 @@ export async function runNightShift(options = {}) {
   const app = provider ? createOmega({ agents, providers: [provider] }) : createOmega({ agents });
   const flow = createAgentFlow({ app, flow: flowString });
 
-  const store = new FileWorkflowRunStore(path.join(checkpointDir, 'checkpoints.json'));
-  
-  let existingRecord = null;
-  try {
-    existingRecord = await store.get(`run-${runIdValue}`);
-  } catch {}
-
-  const results = existingRecord && existingRecord.metadata ? existingRecord.metadata.results || {} : {};
+  const existingRecord = await loadCheckpoint(runIdValue, checkpointDir);
+  const results = existingRecord ? existingRecord.results || {} : {};
   const completedSteps = Object.keys(results);
 
   if (completedSteps.length > 0) {
@@ -169,7 +182,7 @@ export async function runNightShift(options = {}) {
     ollamaError
   };
 
-  await saveCheckpoint(store, runIdValue, pipelineResult);
+  await saveCheckpoint(runIdValue, pipelineResult, checkpointDir);
   await fs.writeFile(path.join(logDir, runIdValue, 'result.json'), JSON.stringify(finalResult, null, 2));
   
   const jsonlLine = JSON.stringify({ timestamp: nowIso(), runId: runIdValue, status: 'completed', summary: pipelineResult?.summary || {} }) + '\n';
@@ -181,17 +194,11 @@ export async function runNightShift(options = {}) {
 export async function resumeNightShift(runId, options = {}) {
   const { repositoryPath = '.', checkpointDir = '.omega/checkpoints', logDir = 'runs' } = options;
   
-  const store = new FileWorkflowRunStore(path.join(checkpointDir, 'checkpoints.json'));
-  const record = await store.get(`run-${runId}`);
+  const record = await loadCheckpoint(runId, checkpointDir);
   
   if (!record) {
     throw new Error(`No checkpoint found for run ${runId}`);
   }
   
   return await runNightShift({ repositoryPath, runId, checkpointDir, logDir, dryRun: true });
-}
-
-async function saveCheckpoint(store, runId, results) {
-  const record = workflowRunRecord(`run-${runId}`, { results }, { timestamp: nowIso() });
-  await store.set(`run-${runId}`, record);
 }

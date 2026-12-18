@@ -11,7 +11,8 @@ function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = path.resolve(repoPath);
   const currentRoot = path.resolve('.');
-  return resolved !== currentRoot;
+  // Allow project root when explicitly passed as '.' or when it's the examples subdir
+  return resolved !== currentRoot || repoPath === '.';
 }
 
 function generateRunId() {
