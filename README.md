@@ -16,7 +16,7 @@ Five Omega agents — **Scout**, **Triager**, **Fixer**, **Verifier**, **Reporte
 - `npm test` — Run all tests (73 passing)
 - `npm run dashboard:build` — Build the React dashboard
 - `npm run dashboard` — Start local dashboard server at http://127.0.0.1:4173
-- `npm run omega:run -- .` — Run Omega pipeline on the real project root (blocked: `build` needs_human)
+- `npm run omega:run -- .` — Run Omega pipeline on the real project root (passed, dry-run, all commands match)
 - `npm run omega:run -- examples/sample-service` — Run Omega pipeline on sample-service (needs_human demo command)
 - `npm run omega:run -- examples/typo-service` — Run Omega pipeline on typo-service (safe_auto_fix tests→test typo)
 - `npm run omega:resume -- <runId>` — Resume a previous run by runId (checkpoint/resume)

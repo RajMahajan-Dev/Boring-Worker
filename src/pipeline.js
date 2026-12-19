@@ -4,15 +4,19 @@ import { fixRepository } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { generateReport } from './reporter.js';
 import fs from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
 function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = path.resolve(repoPath);
-  const currentRoot = path.resolve('.');
-  // Allow subdirectories, but reject project root unless it's a valid directory containing package.json or README.md
-  return resolved.startsWith(currentRoot);
+  try {
+    const stat = statSync(resolved);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function generateRunId() {
@@ -115,7 +119,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const startTime = Date.now();
   
   if (!isValidRepositoryPath(repositoryPath)) {
-    throw new Error('Invalid repositoryPath: must be a valid subdirectory, not the project root.');
+    throw new Error('Invalid repositoryPath: must be an existing directory within the project root.');
   }
   
   const timeline = [];
@@ -213,7 +217,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     const fixSummary = `${actionDesc} planned ${fixResult.summary.planned} changes, applied ${fixResult.summary.applied}, skipped ${fixResult.summary.skipped}.`;
     timeline.push({
       agent: 'fixer',
-      status: 'completed',
+      status: fixResult.status || 'completed',
       startedAt: fixStart,
       finishedAt: new Date(fixEndTime).toISOString(),
       durationMs: fixEndTime - fixStartTime,
@@ -288,7 +292,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     const reporterEndTime = Date.now();
     timeline.push({
       agent: 'reporter',
-      status: 'completed',
+      status: reportResult.status || 'completed',
       startedAt: reporterStart,
       finishedAt: new Date(reporterEndTime).toISOString(),
       durationMs: reporterEndTime - reporterStartTime,

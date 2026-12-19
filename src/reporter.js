@@ -1,4 +1,5 @@
 import { logEvent } from './agent.js';
+import { statSync } from 'node:fs';
 import { scoutRepository } from './agent.js';
 import { triageScoutResult } from './triager.js';
 import { fixRepository } from './fixer.js';
@@ -8,9 +9,12 @@ import { resolve } from 'node:path';
 function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = resolve(repoPath);
-  const currentRoot = resolve('.');
-  // Allow the project root (resolved === currentRoot) and subdirectories
-  return resolved.startsWith(currentRoot);
+  try {
+    const stat = statSync(resolved);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function formatList(items) {
@@ -105,10 +109,12 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
   md += `- Human decision required: ${verifierResult.checks.humanDecisionRequired ? 'yes' : 'no'}\n`;
   md += `- Tests: ${verifierResult.checks.tests && verifierResult.checks.tests.status !== 'not_run' ? verifierResult.checks.tests.status : 'not run'}\n\n`;
   
-  if (timeline && Array.isArray(timeline) && timeline.length > 0) {
+  const displayTimeline = timeline ? [...timeline] : [];
+  displayTimeline.push({ agent: 'reporter', status, summary: 'Report generated.' });
+  if (displayTimeline.length > 0) {
     md += `## Agent timeline\n`;
     let i = 1;
-    for (const entry of timeline) {
+    for (const entry of displayTimeline) {
       md += `${i}. ${entry.agent.charAt(0).toUpperCase() + entry.agent.slice(1)} - ${entry.status} - ${entry.summary}\n`;
       i++;
     }

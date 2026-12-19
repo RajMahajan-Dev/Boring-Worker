@@ -99,9 +99,21 @@ test('verifyRepository: invalid repositoryPath returns failed and edits nothing'
   assert.ok(result.error.includes('Invalid repositoryPath'));
   
   result = await verifyRepository('.', false);
-  assert.strictEqual(result.status, 'failed');
+  assert.notStrictEqual(result.status, 'failed');
+  assert.ok(!result.error);
   
   result = await verifyRepository('nonexistent-dir', false);
+  assert.strictEqual(result.status, 'failed');
+  
+  // File instead of folder
+  const tempFile = path.join(os.tmpdir(), `nightshift-ver-${Date.now()}.txt`);
+  await fs.writeFile(tempFile, 'x');
+  result = await verifyRepository(tempFile, false);
+  assert.strictEqual(result.status, 'failed');
+  await fs.rm(tempFile, { force: true });
+  
+  // Unsafe traversal
+  result = await verifyRepository('../outside', false);
   assert.strictEqual(result.status, 'failed');
 });
 

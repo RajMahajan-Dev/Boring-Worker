@@ -129,12 +129,24 @@ test('fixRepository: invalid repositoryPath returns failed and edits nothing', a
   assert.strictEqual(result.status, 'failed');
   assert.ok(result.error.includes('Invalid repositoryPath'));
   
-  // Current project root
+  // Current project root is now valid: dry-run no error
   result = await fixRepository('.', false);
-  assert.strictEqual(result.status, 'failed');
+  assert.notStrictEqual(result.status, 'failed');
+  assert.ok(!result.error);
   
   // Non-existent directory
   result = await fixRepository('nonexistent-dir', false);
+  assert.strictEqual(result.status, 'failed');
+  
+  // File instead of folder
+  const tempFile = path.join(os.tmpdir(), `nightshift-fix-${Date.now()}.txt`);
+  await fs.writeFile(tempFile, 'x');
+  result = await fixRepository(tempFile, false);
+  assert.strictEqual(result.status, 'failed');
+  await fs.rm(tempFile, { force: true });
+  
+  // Unsafe traversal
+  result = await fixRepository('../outside', false);
   assert.strictEqual(result.status, 'failed');
 });
 

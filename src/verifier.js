@@ -2,14 +2,19 @@ import { logEvent } from './agent.js';
 import { scoutRepository } from './agent.js';
 import { triageScoutResult } from './triager.js';
 import fs from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
   const resolved = path.resolve(repoPath);
-  const currentRoot = path.resolve('.');
-  return resolved !== currentRoot;
+  try {
+    const stat = statSync(resolved);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 async function runNpmTest(repoPath) {

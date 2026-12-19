@@ -53,14 +53,21 @@ test('runPipeline: sample-service style pipeline returns blocked with 5-agent ti
   assert.strictEqual(result.timeline.length, 5);
   
   const expectedAgents = ['scout', 'triager', 'fixer', 'verifier', 'reporter'];
+  const expectedStatuses = ['completed', 'completed', 'awaiting_human', 'completed', 'blocked'];
   for (let i = 0; i < 5; i++) {
     assert.strictEqual(result.timeline[i].agent, expectedAgents[i]);
-    assert.strictEqual(result.timeline[i].status, 'completed');
+    assert.strictEqual(result.timeline[i].status, expectedStatuses[i]);
     assert.ok(result.timeline[i].startedAt);
     assert.ok(result.timeline[i].finishedAt);
     assert.ok(typeof result.timeline[i].durationMs === 'number');
     assert.ok(result.timeline[i].summary);
   }
+  
+  // Timeline statuses match each agent's own result status.
+  assert.strictEqual(result.timeline[0].status, 'completed');
+  assert.strictEqual(result.timeline[1].status, 'completed');
+  assert.strictEqual(result.timeline[2].status, 'awaiting_human');
+  assert.strictEqual(result.timeline[4].status, 'blocked');
   
   assert.strictEqual(result.summary.needsHuman, 1);
   assert.strictEqual(result.summary.appliedChanges, 0);
@@ -143,9 +150,24 @@ test('runPipeline: clean repository returns passed with no action needed', async
 });
 
 test('runPipeline: invalid repositoryPath returns failed result', async () => {
-  const result = await runPipeline('nonexistent-repo-path', {});
-  assert.strictEqual(result.status, 'failed');
-  assert.ok(result.error);
+  let error = null;
+  try {
+    await runPipeline('nonexistent-repo-path', {});
+  } catch (err) {
+    error = err;
+  }
+  assert.ok(error);
+  assert.ok(error.message.includes('Invalid repositoryPath') || error.message.includes('must be an existing directory'));
+});
+
+test('runPipeline: root dot is valid', async () => {
+  const result = await runPipeline('.', { applySafe: false, runTests: false });
+  assert.notStrictEqual(result.status, 'failed');
+  assert.ok(result.timeline.length === 5);
+  assert.ok(result.timeline.some(e => e.agent === 'reporter'));
+  for (const e of result.timeline) {
+    assert.ok(['completed', 'no_action', 'passed'].includes(e.status));
+  }
 });
 
 test('runPipeline: --out writes Markdown report inside project folder', async () => {

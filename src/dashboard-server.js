@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import { runPipeline } from './pipeline.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,12 +16,16 @@ app.use(express.json());
 const ALLOWED_REPOS = ['.', 'examples/sample-service', 'examples/typo-service'];
 
 function validateRepositoryPath(repoPath) {
-  if (!ALLOWED_REPOS.includes(repoPath)) {
+  if (!repoPath || !ALLOWED_REPOS.includes(repoPath)) {
     return false;
   }
   const resolved = path.resolve(PROJECT_ROOT, repoPath);
-  const currentRoot = path.resolve(PROJECT_ROOT);
-  return resolved.startsWith(currentRoot);
+  try {
+    const stat = statSync(resolved);
+    return stat.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 app.get('/api/health', (req, res) => {

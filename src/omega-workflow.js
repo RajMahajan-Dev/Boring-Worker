@@ -178,7 +178,7 @@ export async function runNightShift(options = {}) {
     runId: runIdValue,
     status: 'completed',
     pipelineResult,
-    omegaFlowStatus: omegaFlowResult?.status || 'completed',
+    omegaFlowStatus: pipelineResult?.status === 'passed' ? 'completed' : pipelineResult?.status === 'failed' ? 'failed' : (omegaFlowResult?.status || 'completed'),
     ollamaError
   };
 

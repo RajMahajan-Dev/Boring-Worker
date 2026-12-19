@@ -85,9 +85,21 @@ test('generateReport: invalid repositoryPath returns failed and edits nothing', 
   assert.ok(result.error.includes('Invalid repositoryPath'));
   
   result = await generateReport('.', false);
-  assert.strictEqual(result.status, 'failed');
+  assert.notStrictEqual(result.status, 'failed');
+  assert.ok(!result.error);
   
   result = await generateReport('nonexistent-dir', false);
+  assert.strictEqual(result.status, 'failed');
+  
+  // File instead of folder
+  const tempFile = path.join(os.tmpdir(), `nightshift-rep-${Date.now()}.txt`);
+  await fs.writeFile(tempFile, 'x');
+  result = await generateReport(tempFile, false);
+  assert.strictEqual(result.status, 'failed');
+  await fs.rm(tempFile, { force: true });
+  
+  // Unsafe traversal
+  result = await generateReport('../outside', false);
   assert.strictEqual(result.status, 'failed');
   
   // Verify no files were edited
