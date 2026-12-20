@@ -101,9 +101,9 @@ export function StatusMark({
     }
     const unit = determinate ? C : P;
     const to = Math.floor(travel.get() / unit) * unit;
-    animate(travel, to, UI).then(() => {
+    void animate(travel, to, UI).then(() => {
       if (gen.current === g) travel.jump(0);
-    });
+    }).catch(() => {});
   }, [status, determinate, targetArc, reduce, C, P, spinDuration]);
 
   const spoken = TEXT[status] + (determinate ? `, ${Math.round(clamp01(progress) * 100)}%` : '');
