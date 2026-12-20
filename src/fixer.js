@@ -227,3 +227,23 @@ export async function fixRepository(repositoryPath, apply = false) {
   
   return result;
 }
+
+/** Fix exactly one Triager task. Used by Continuous Mode queue. */
+export async function fixSingleTask(repositoryPath, task, scriptKeys, apply = false) {
+  if (!task || task.decision !== 'safe_auto_fix' || task.requiresHumanApproval) {
+    return { status: 'skipped', change: null, reason: 'Task is not safe_auto_fix.' };
+  }
+  if (RISKY_COMMANDS.includes(task.command)) {
+    return { status: 'skipped', change: null, reason: `Command '${task.command}' is risky. Fixer never fixes risky commands.` };
+  }
+  const replacement = findReplacement(task.command, scriptKeys || []);
+  if (!replacement) return { status: 'skipped', change: null, reason: 'No clear matching script found in package.json.' };
+  const readmePath = path.join(repositoryPath, 'README.md');
+  const content = await fs.readFile(readmePath, 'utf8');
+  const from = `npm run ${task.command}`;
+  const to = `npm run ${replacement}`;
+  if (!content.includes(from)) return { status: 'skipped', change: null, reason: `Pattern '${from}' not found in README.md.` };
+  const change = createChange(task.id, 'README.md', from, to, Boolean(apply));
+  if (apply) await fs.writeFile(readmePath, content.replaceAll(from, to), 'utf8');
+  return { status: apply ? 'applied' : 'planned', change, replacement, reason: null };
+}

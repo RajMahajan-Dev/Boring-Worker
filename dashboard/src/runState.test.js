@@ -92,3 +92,29 @@ test('filterLogs returns matching decision rows', () => {
   assert.strictEqual(filterLogs(events, 'rerouted').length, 1);
   assert.strictEqual(filterLogs(events, 'rejected').length, 1);
 });
+
+import { REPOSITORIES, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary } from './runState.js';
+
+test('dashboard: selector includes root dot and examples', () => {
+  assert.deepStrictEqual(REPOSITORIES.map((r) => r.value), ['.', 'examples/sample-service', 'examples/typo-service']);
+});
+
+test('dashboard: no events means Waiting cards and no fake decision labels', () => {
+  const states = deriveAgentStates([], null);
+  for (const id of ['scout', 'triager', 'fixer', 'verifier', 'reporter']) assert.strictEqual(states[id].label, 'Waiting');
+  const labels = decisionLabelsFromEvents([]);
+  assert.ok(Object.values(labels).every((v) => v === null));
+  assert.strictEqual(latestRunSummary([], [], null, null).status, 'idle');
+});
+
+test('dashboard: latest continuous state drives status, queue and counts', () => {
+  const summary = latestRunSummary(
+    [{ event: 'task_started', timestamp: '2026-12-20T00:00:00Z', summary: 'Task builds' }],
+    [], null,
+    { runId: 'c1', status: 'running', repositoryPath: '.', currentTask: 'builds', queue: [{ command: 'devs' }], counts: { solved: 1, planned: 0, blocked: 1, remaining: 1 }, watchState: 'solving' }
+  );
+  assert.strictEqual(summary.status, 'running');
+  assert.strictEqual(summary.currentTask, 'builds');
+  assert.deepStrictEqual(summary.queue, ['devs']);
+  assert.strictEqual(summary.counts.solved, 1);
+});

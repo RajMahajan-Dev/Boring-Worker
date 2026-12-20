@@ -136,12 +136,14 @@ app.get('/api/logs', async (req, res) => {
           repositoryPath: event.repositoryPath,
           mode: event.mode,
           finalStatus: null,
+          counts: event.counts || null,
           decisions: { accepted: 0, rejected: 0, rerouted: 0 }
         });
-      } else if (event.event === 'run_completed' || event.event === 'run_failed') {
+      } else if (event.event === 'run_completed' || event.event === 'run_failed' || event.event === 'run_interrupted') {
         const run = runsById.get(event.runId);
         if (run) {
           run.finalStatus = event.status;
+          if (event.counts) run.counts = event.counts;
         }
       } else if (event.decision) {
         const run = runsById.get(event.runId);
@@ -154,13 +156,19 @@ app.get('/api/logs', async (req, res) => {
     }
 
     const recentRuns = Array.from(runsById.values())
-      .filter(r => r.finalStatus !== null)
       .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
       .slice(0, 10);
+
+    let latestResult = null;
+    let continuousState = null;
+    try { latestResult = JSON.parse(await fs.readFile(path.join(LOGS_DIR, 'latest-result.json'), 'utf8')); } catch { /* none yet */ }
+    try { continuousState = JSON.parse(await fs.readFile(path.join(LOGS_DIR, 'continuous-state.json'), 'utf8')); } catch { /* none yet */ }
 
     res.json({
       events: recentEvents,
       runs: recentRuns,
+      latestResult,
+      continuousState,
       skippedLines
     });
   } catch (err) {
@@ -222,9 +230,11 @@ app.use((req, res, next) => {
   }
 });
 
-const PORT = 4173;
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`Night Shift Dashboard server running at http://127.0.0.1:${PORT}`);
-});
+const PORT = Number(process.env.PORT || 4173);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  app.listen(PORT, '127.0.0.1', () => {
+    console.log(`Night Shift Dashboard server running at http://127.0.0.1:${PORT}`);
+  });
+}
 
 export default app;

@@ -1,4 +1,5 @@
 import { runNightShift, resumeNightShift } from './omega-workflow.js';
+import { runContinuous, resumeContinuous } from './continuous.js';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 
@@ -7,8 +8,8 @@ async function main() {
   const command = args[0];
   const targetPath = args[1] || '.';
 
-  if (!command || (command !== 'run' && command !== 'resume' && command !== 'launch')) {
-    console.error('Usage: node src/omega-cli.js <run|resume|launch> [repositoryPath] [options]');
+  if (!command || (command !== 'run' && command !== 'resume' && command !== 'launch' && command !== 'continuous')) {
+    console.error('Usage: node src/omega-cli.js <run|resume|launch|continuous> [repositoryPath] [options]\nContinuous: node src/omega-cli.js continuous <repositoryPath> --hours 6 --apply-safe');
     process.exit(1);
   }
 
@@ -33,10 +34,35 @@ async function main() {
     }
     console.log(`[Omega CLI] Resuming run ${runId} on ${repositoryPath}`);
     try {
-      const result = await resumeNightShift(runId, { repositoryPath });
+      const applySafe = args.includes('--apply-safe') ? true : undefined;
+      let result;
+      try {
+        result = await resumeContinuous(runId, { repositoryPath, applySafe });
+      } catch (err) {
+        if (!/No continuous checkpoint/.test(err.message)) throw err;
+        result = await resumeNightShift(runId, { repositoryPath });
+      }
       console.log('[Omega CLI] Resume completed successfully:', JSON.stringify(result, null, 2));
     } catch (err) {
       console.error('[Omega CLI] Resume failed:', err.message);
+      process.exit(1);
+    }
+  } else if (command === 'continuous') {
+    const applySafe = args.includes('--apply-safe');
+    const hours = args.includes('--hours') ? Number(args[args.indexOf('--hours') + 1]) : 6;
+    const seconds = args.includes('--seconds') ? Number(args[args.indexOf('--seconds') + 1]) : null;
+    const runId = args.includes('--run-id') ? args[args.indexOf('--run-id') + 1] : undefined;
+    if (!Number.isFinite(hours) || hours < 0 || (seconds !== null && (!Number.isFinite(seconds) || seconds < 0))) {
+      console.error('Invalid duration. Example: node src/omega-cli.js continuous . --hours 6 --apply-safe');
+      process.exit(1);
+    }
+    console.log(`[Continuous] Solving tasks one by one on ${targetPath} (${applySafe ? 'apply-safe' : 'dry-run'}), then watching. No 15-minute wait.`);
+    try {
+      const result = await runContinuous({ repositoryPath: targetPath, applySafe, runId, durationMs: seconds !== null ? seconds * 1000 : hours * 3600 * 1000 });
+      console.log('[Continuous] Final result:', JSON.stringify({ runId: result.runId, status: result.status, counts: result.counts, spokenSummary: result.spokenSummary, logPath: result.logPath, checkpointPath: result.checkpointPath }, null, 2));
+      if (result.status === 'failed') process.exit(1);
+    } catch (err) {
+      console.error('[Continuous] Failed:', err.message);
       process.exit(1);
     }
   } else if (command === 'launch') {

@@ -1,7 +1,7 @@
 {
   "name": "nightshift-scout",
   "version": "1.0.0",
-  "description": "Scout agent for WeMakeDevs Night Shift project",
+  "description": "Boring-Worker: five Omega agents that continuously solve README maintenance tasks one by one",
   "type": "module",
   "main": "src/agent.js",
   "scripts": {
@@ -17,7 +17,8 @@
     "dashboard:dev": "cd dashboard && npm run dev",
     "omega:run": "node src/omega-cli.js run",
     "omega:resume": "node src/omega-cli.js resume",
-    "omega:launch": "node src/omega-cli.js launch"
+    "omega:launch": "node src/omega-cli.js launch",
+    "omega:continuous": "node src/omega-cli.js continuous"
   },
   "keywords": [
     "github",

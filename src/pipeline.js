@@ -23,9 +23,9 @@ function generateRunId() {
   return crypto.randomBytes(12).toString('hex');
 }
 
-function getLogFilePath() {
+function getLogFilePath(logDir = 'logs') {
   const date = new Date().toISOString().split('T')[0];
-  return path.join('logs', `nightshift-${date}.jsonl`);
+  return path.join(logDir, `nightshift-${date}.jsonl`);
 }
 
 async function writeLogEntry(logEntry, logFilePath) {
@@ -112,9 +112,9 @@ function validateOutPath(outPath) {
 }
 
 export async function runPipeline(repositoryPath, options = {}) {
-  const { applySafe = false, runTests = false, out = null, onEvent = null } = options;
+  const { applySafe = false, runTests = false, out = null, onEvent = null, logDir = 'logs' } = options;
   const runId = generateRunId();
-  const logFilePath = getLogFilePath();
+  const logFilePath = getLogFilePath(logDir);
   const startedAt = new Date().toISOString();
   const startTime = Date.now();
   
@@ -135,15 +135,20 @@ export async function runPipeline(repositoryPath, options = {}) {
     }
   };
 
+  const log = async (entry) => { const err = await writeLogEntry(entry, logFilePath); emit(entry); return err; };
+  const decision = async (fromAgent, toAgent, decisionValue, summary) => {
+    const entry = { ...createLogEntry(runId, 'decision', fromAgent, decisionValue, repositoryPath, mode, null, summary), decision: decisionValue, fromAgent, toAgent, message: summary };
+    await log(entry);
+  };
+
   const startEntry = createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.');
-  await writeLogEntry(startEntry, logFilePath);
-  emit(startEntry);
+  await log(startEntry);
   
   // 1. Scout
   const scoutStart = new Date().toISOString();
   const scoutStartTime = Date.now();
   let scoutResult;
-  await writeLogEntry(createLogEntry(runId, 'agent_started', 'scout', 'started', repositoryPath, mode, null, 'Scout started.'), logFilePath);
+  await log(createLogEntry(runId, 'agent_started', 'scout', 'started', repositoryPath, mode, null, 'Scout started.'));
   try {
     scoutResult = await scoutRepository(repositoryPath);
     const scoutEndTime = Date.now();
@@ -157,7 +162,8 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: scoutEndTime - scoutStartTime,
       summary: missingStr
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'scout', 'completed', repositoryPath, mode, scoutEndTime - scoutStartTime, missingStr), logFilePath);
+    await log(createLogEntry(runId, 'agent_completed', 'scout', 'completed', repositoryPath, mode, scoutEndTime - scoutStartTime, missingStr));
+    await decision('scout', 'triager', 'accepted', 'Scout findings accepted by Triager.');
   } catch (err) {
     const scoutEndTime = Date.now();
     timeline.push({
@@ -168,7 +174,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: scoutEndTime - scoutStartTime,
       summary: `Scout failed: ${err.message}`
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'scout', 'failed', repositoryPath, mode, scoutEndTime - scoutStartTime, `Scout failed: ${err.message}`, err.message), logFilePath);
+    await log(createLogEntry(runId, 'agent_failed', 'scout', 'failed', repositoryPath, mode, scoutEndTime - scoutStartTime, `Scout failed: ${err.message}`, err.message));
     return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
@@ -176,7 +182,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const triageStart = new Date().toISOString();
   const triageStartTime = Date.now();
   let triageResult;
-  await writeLogEntry(createLogEntry(runId, 'agent_started', 'triager', 'started', repositoryPath, mode, null, 'Triager started.'), logFilePath);
+  await log(createLogEntry(runId, 'agent_started', 'triager', 'started', repositoryPath, mode, null, 'Triager started.'));
   try {
     triageResult = triageScoutResult(scoutResult);
     const triageEndTime = Date.now();
@@ -190,7 +196,9 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: triageEndTime - triageStartTime,
       summary: `${safeFix} safe auto-fix, ${needsHum} needs human.`
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'triager', 'completed', repositoryPath, mode, triageEndTime - triageStartTime, `${safeFix} safe auto-fix, ${needsHum} needs human.`), logFilePath);
+    await log(createLogEntry(runId, 'agent_completed', 'triager', 'completed', repositoryPath, mode, triageEndTime - triageStartTime, `${safeFix} safe auto-fix, ${needsHum} needs human.`));
+    if (safeFix > 0) await decision('triager', 'fixer', 'accepted', 'Safe auto-fix task accepted by Fixer.');
+    if (needsHum > 0) await decision('triager', 'human', 'rerouted', 'Needs-human task rerouted to Human Gate.');
   } catch (err) {
     const triageEndTime = Date.now();
     timeline.push({
@@ -201,7 +209,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: triageEndTime - triageStartTime,
       summary: `Triager failed: ${err.message}`
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'triager', 'failed', repositoryPath, mode, triageEndTime - triageStartTime, `Triager failed: ${err.message}`, err.message), logFilePath);
+    await log(createLogEntry(runId, 'agent_failed', 'triager', 'failed', repositoryPath, mode, triageEndTime - triageStartTime, `Triager failed: ${err.message}`, err.message));
     return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
@@ -209,7 +217,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const fixStart = new Date().toISOString();
   const fixStartTime = Date.now();
   let fixResult;
-  await writeLogEntry(createLogEntry(runId, 'agent_started', 'fixer', 'started', repositoryPath, mode, null, 'Fixer started.'), logFilePath);
+  await log(createLogEntry(runId, 'agent_started', 'fixer', 'started', repositoryPath, mode, null, 'Fixer started.'));
   try {
     fixResult = await fixRepository(repositoryPath, applySafe);
     const fixEndTime = Date.now();
@@ -223,7 +231,8 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: fixEndTime - fixStartTime,
       summary: fixSummary
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'fixer', 'completed', repositoryPath, mode, fixEndTime - fixStartTime, fixSummary), logFilePath);
+    await log(createLogEntry(runId, 'agent_completed', 'fixer', 'completed', repositoryPath, mode, fixEndTime - fixStartTime, fixSummary));
+    await decision('fixer', 'verifier', fixResult.summary.skipped > 0 && fixResult.summary.planned === 0 ? 'rejected' : 'accepted', fixResult.summary.skipped > 0 && fixResult.summary.planned === 0 ? 'Fixer rejected unsafe task; Verifier confirms blocked state.' : 'Fixer result accepted by Verifier.');
   } catch (err) {
     const fixEndTime = Date.now();
     timeline.push({
@@ -234,7 +243,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: fixEndTime - fixStartTime,
       summary: `Fixer failed: ${err.message}`
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'fixer', 'failed', repositoryPath, mode, fixEndTime - fixStartTime, `Fixer failed: ${err.message}`, err.message), logFilePath);
+    await log(createLogEntry(runId, 'agent_failed', 'fixer', 'failed', repositoryPath, mode, fixEndTime - fixStartTime, `Fixer failed: ${err.message}`, err.message));
     return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
@@ -242,7 +251,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const verifierStart = new Date().toISOString();
   const verifierStartTime = Date.now();
   let verifierResult;
-  await writeLogEntry(createLogEntry(runId, 'agent_started', 'verifier', 'started', repositoryPath, mode, null, 'Verifier started.'), logFilePath);
+  await log(createLogEntry(runId, 'agent_started', 'verifier', 'started', repositoryPath, mode, null, 'Verifier started.'));
   try {
     verifierResult = await verifyRepository(repositoryPath, runTests);
     const verifierEndTime = Date.now();
@@ -260,7 +269,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: verifierEndTime - verifierStartTime,
       summary: verifierSummary
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'verifier', verifierResult.status === 'failed' ? 'failed' : 'completed', repositoryPath, mode, verifierEndTime - verifierStartTime, verifierSummary), logFilePath);
+    await log(createLogEntry(runId, 'agent_completed', 'verifier', verifierResult.status === 'failed' ? 'failed' : 'completed', repositoryPath, mode, verifierEndTime - verifierStartTime, verifierSummary));
   } catch (err) {
     const verifierEndTime = Date.now();
     timeline.push({
@@ -271,7 +280,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: verifierEndTime - verifierStartTime,
       summary: `Verifier failed: ${err.message}`
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'verifier', 'failed', repositoryPath, mode, verifierEndTime - verifierStartTime, `Verifier failed: ${err.message}`, err.message), logFilePath);
+    await log(createLogEntry(runId, 'agent_failed', 'verifier', 'failed', repositoryPath, mode, verifierEndTime - verifierStartTime, `Verifier failed: ${err.message}`, err.message));
     return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
@@ -279,7 +288,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const reporterStart = new Date().toISOString();
   const reporterStartTime = Date.now();
   let reportResult;
-  await writeLogEntry(createLogEntry(runId, 'agent_started', 'reporter', 'started', repositoryPath, mode, null, 'Reporter started.'), logFilePath);
+  await log(createLogEntry(runId, 'agent_started', 'reporter', 'started', repositoryPath, mode, null, 'Reporter started.'));
   try {
     const precomputed = {
       scoutResult,
@@ -298,7 +307,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: reporterEndTime - reporterStartTime,
       summary: 'Report generated.'
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_completed', 'reporter', 'completed', repositoryPath, mode, reporterEndTime - reporterStartTime, 'Report generated.'), logFilePath);
+    await log(createLogEntry(runId, 'agent_completed', 'reporter', 'completed', repositoryPath, mode, reporterEndTime - reporterStartTime, 'Report generated.'));
   } catch (err) {
     const reporterEndTime = Date.now();
     timeline.push({
@@ -309,7 +318,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       durationMs: reporterEndTime - reporterStartTime,
       summary: `Reporter failed: ${err.message}`
     });
-    await writeLogEntry(createLogEntry(runId, 'agent_failed', 'reporter', 'failed', repositoryPath, mode, reporterEndTime - reporterStartTime, `Reporter failed: ${err.message}`, err.message), logFilePath);
+    await log(createLogEntry(runId, 'agent_failed', 'reporter', 'failed', repositoryPath, mode, reporterEndTime - reporterStartTime, `Reporter failed: ${err.message}`, err.message));
     return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
   }
   
@@ -328,7 +337,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   
   // Log run_completed
   const runCompletedEntry = createLogEntry(runId, 'run_completed', null, status, repositoryPath, mode, durationMs, `Pipeline ${status}.`);
-  logError = await writeLogEntry(runCompletedEntry, logFilePath);
+  logError = await log(runCompletedEntry);
   
   // Generate spoken summary
   const fullResult = {
@@ -361,7 +370,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     `## Spoken summary\n${spokenSummary}\n\n## Safety`
   );
   
-  return {
+  const finalObject = {
     agent: 'nightshift',
     status,
     repositoryPath,
@@ -391,6 +400,12 @@ export async function runPipeline(repositoryPath, options = {}) {
     logError,
     markdown: finalMarkdown
   };
+  try {
+    await fs.mkdir(logDir, { recursive: true });
+    await fs.writeFile(path.join(logDir, 'latest-result.json'), JSON.stringify(finalObject, null, 2), 'utf8');
+  } catch { /* dashboard falls back to logs */ }
+  await decision('verifier', status === 'blocked' ? 'human' : 'reporter', status === 'blocked' ? 'rerouted' : 'accepted', status === 'blocked' ? 'Verifier rerouted blocked result to Human Gate.' : 'Verifier result accepted by Reporter.');
+  return finalObject;
 }
 
 function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, errorMsg, runId, logFilePath) {

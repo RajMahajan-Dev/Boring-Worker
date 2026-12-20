@@ -104,3 +104,72 @@ export function filterLogs(events, filter) {
   if (!filter || filter === 'all') return events;
   return events.filter(e => e.decision === filter);
 }
+
+export const REPOSITORIES = [
+  { value: '.', label: '. (real Boring-Worker repo root)' },
+  { value: 'examples/sample-service', label: 'examples/sample-service (demo missing, blocked)' },
+  { value: 'examples/typo-service', label: 'examples/typo-service (tests to test typo, fix_pending)' }
+];
+
+export const AGENT_IDS = ['scout', 'triager', 'fixer', 'verifier', 'reporter'];
+
+/** Truthful agent card states from real events only. No event = Waiting. */
+export function deriveAgentStates(events = [], result = null) {
+  const states = {};
+  for (const id of AGENT_IDS) states[id] = { status: 'pending', label: 'Waiting', action: 'Waiting', summary: '' };
+  for (const e of events) {
+    if (!e.agent || !states[e.agent]) continue;
+    if (e.event === 'agent_started' || e.event === 'task_started') {
+      states[e.agent] = { status: 'running', label: 'Running', action: e.summary || 'Working', summary: e.summary || '' };
+    } else if (e.event === 'agent_completed' || e.event === 'task_completed') {
+      states[e.agent] = { status: 'done', label: 'Completed', action: e.summary || 'Completed', summary: e.summary || '' };
+    } else if (e.event === 'task_blocked') {
+      states[e.agent] = { status: 'failed', label: 'Blocked', action: e.summary || 'Blocked', summary: e.summary || '' };
+    } else if (e.event === 'agent_failed' || e.event === 'run_failed') {
+      states[e.agent] = { status: 'failed', label: 'Failed', action: e.summary || 'Failed', summary: e.summary || '' };
+    } else if (e.event === 'heartbeat' || e.event === 'watch_started') {
+      states[e.agent] = { status: 'running', label: 'Watching', action: e.summary || 'Watching', summary: e.summary || '' };
+    }
+  }
+  if (result?.timeline) {
+    for (const entry of result.timeline) {
+      if (!states[entry.agent]) continue;
+      const done = ['completed', 'passed', 'no_action', 'dry_run', 'awaiting_human', 'blocked', 'fix_pending'].includes(entry.status);
+      states[entry.agent] = {
+        status: entry.status === 'failed' ? 'failed' : done ? 'done' : states[entry.agent].status,
+        label: entry.status === 'failed' ? 'Failed' : done ? 'Completed' : states[entry.agent].label,
+        action: entry.summary || states[entry.agent].action,
+        summary: entry.summary || ''
+      };
+    }
+  }
+  return states;
+}
+
+export function decisionLabelsFromEvents(events = []) {
+  const labels = { 'scout-triager': null, 'triager-fixer': null, 'triager-human': null, 'fixer-verifier': null, 'verifier-reporter': null, 'verifier-human': null };
+  for (const e of events) {
+    if (e.decision && e.fromAgent && e.toAgent) labels[`${e.fromAgent}-${e.toAgent}`] = e.decision;
+  }
+  return labels;
+}
+
+export function latestRunSummary(events = [], runs = [], latestResult = null, continuousState = null) {
+  const last = events.length ? events[events.length - 1] : null;
+  const counts = continuousState?.counts || (latestResult?.counts) || {
+    solved: latestResult?.summary?.appliedChanges ?? 0,
+    planned: latestResult?.summary?.plannedChanges ?? 0,
+    blocked: latestResult?.summary?.needsHuman ?? 0,
+    remaining: continuousState?.queue?.length ?? 0
+  };
+  return {
+    status: continuousState?.status === 'running' ? 'running' : (latestResult?.status || runs[0]?.finalStatus || 'idle'),
+    runId: continuousState?.runId || latestResult?.runId || runs[0]?.runId || null,
+    repositoryPath: continuousState?.repositoryPath || latestResult?.repositoryPath || runs[0]?.repositoryPath || null,
+    currentTask: continuousState?.currentTask || null,
+    queue: continuousState?.queue?.map((t) => t.command || t) || [],
+    counts,
+    watchState: continuousState?.watchState || null,
+    lastEvent: last ? { event: last.event, timestamp: last.timestamp, summary: last.summary || '' } : null
+  };
+}
