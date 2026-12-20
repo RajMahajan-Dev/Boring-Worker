@@ -131,7 +131,7 @@ export default function App() {
   return (
     <div className="app">
       <div className="iridescence-bg" aria-hidden="true">
-        <Iridescence color="#ffffff" hueShift={-1} saturation={1.1} brightness={0.35} contrast={3} speed={1.25} scale={0.9} detail={9} warp={1} rotation={0} mouseReact amplitude={0.18} stir={0.7} sheen={0.35} clickSwirl grain={0.65} fade={0} opacity={0.6} resolution={0.75} />
+        <Iridescence color="#ffffff" hueShift={-1} saturation={1.1} brightness={0.58} contrast={3} speed={1.25} scale={0.9} detail={9} warp={1} rotation={0} mouseReact amplitude={0.18} stir={0.7} sheen={0.35} clickSwirl grain={0.65} fade={0} opacity={0.88} resolution={0.75} />
         <div className="iridescence-overlay" />
       </div>
       <div className="app-content">
