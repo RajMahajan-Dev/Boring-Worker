@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, resolveFileInsideRoot } from './safe-path.js';
+import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary } from './ai-brain.js';
 
 
 function generateRunId() {
@@ -118,6 +119,12 @@ export async function runPipeline(repositoryPath, options = {}) {
   
   const timeline = [];
   const mode = createPr ? 'create-pr' : applySafe ? 'apply-safe' : 'dry-run';
+  // AI brain: local Ollama by default (health-checked once); --no-ai /
+  // MARIGOLD_AI=off disables. Unreachable Ollama -> deterministic fallback.
+  const brain = options.aiBrain || createAiBrain(options);
+  const aiThoughts = [];
+  let decisionOverrides = {};
+  const aiStatus = () => ({ enabled: brain.enabled !== false, available: brain.available, model: brain.model, host: brain.host, reason: brain.unavailableReason || null });
   let prContext = null;
   
   const emit = (eventData) => {
@@ -138,6 +145,21 @@ export async function runPipeline(repositoryPath, options = {}) {
 
   const startEntry = createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.');
   await log(startEntry);
+  const think = async (agent, task, context) => collectThought(brain, aiThoughts, { agent, task, context }, async (evt) => {
+    if (evt.type === 'ai_thought') {
+      await log({ ...createLogEntry(runId, 'ai_thought', agent, evt.decision || 'thought', repositoryPath, mode, null, `${agent} AI thought (${evt.model}): ${evt.thought}`),
+        aiThought: evt.thought, model: evt.model, decision: evt.decision, confidence: evt.confidence });
+    } else {
+      await log(createLogEntry(runId, 'ai_unavailable', agent, 'fallback', repositoryPath, mode, null, `AI unavailable, deterministic fallback: ${evt.reason}`));
+    }
+  });
+  if (brain.enabled !== false && typeof brain.ensure === 'function') {
+    const available = await brain.ensure();
+    await log(createLogEntry(runId, available ? 'ai_available' : 'ai_unavailable', null, available ? 'available' : 'fallback', repositoryPath, mode, null,
+      available ? `Ollama AI brain ready: ${brain.model} at ${brain.host}. Agents hand thoughts to each other.` : `AI unavailable, deterministic fallback: ${brain.unavailableReason}`));
+  } else if (brain.enabled === false) {
+    await log(createLogEntry(runId, 'ai_unavailable', null, 'disabled', repositoryPath, mode, null, 'AI disabled (--no-ai). Deterministic pipeline only.'));
+  }
   if (createPr) {
     prContext = await preparePrBranch(safeRepositoryPath, runId);
     await log(createLogEntry(runId, 'pr_branch', 'fixer', prContext.ok ? 'prepared' : 'failed', repositoryPath, mode, null,
@@ -165,6 +187,10 @@ export async function runPipeline(repositoryPath, options = {}) {
     });
     await log(createLogEntry(runId, 'agent_completed', 'scout', 'completed', repositoryPath, mode, scoutEndTime - scoutStartTime, missingStr));
     await decision('scout', 'triager', 'accepted', 'Scout findings accepted by Triager.');
+    if (scoutResult.missing.length) {
+      await think('scout', `Interpret these missing README commands and hand your reasoning to Triager: ${scoutResult.missing.join(', ')}`,
+        { missing: scoutResult.missing, readmeCommands: scoutResult.readmeCommands, scriptKeys: scoutResult.scriptKeys });
+    }
   } catch (err) {
     const scoutEndTime = Date.now();
     timeline.push({
@@ -186,6 +212,12 @@ export async function runPipeline(repositoryPath, options = {}) {
   await log(createLogEntry(runId, 'agent_started', 'triager', 'started', repositoryPath, mode, null, 'Triager started.'));
   try {
     triageResult = triageScoutResult(scoutResult);
+    if (triageResult.tasks.length) {
+      const triagerThought = await think('triager', 'Classify each missing command and give per-task decisions in tasks[]. Build on Scout thought.',
+        { missing: scoutResult.missing, scriptKeys: scoutResult.scriptKeys, deterministicTasks: triageResult.tasks.map((t) => ({ command: t.command, decision: t.decision, reason: t.reason })) });
+      decisionOverrides = applyTriagerThought(triageResult.tasks, triagerThought);
+      triageResult.summary = recountTriage(triageResult.tasks);
+    }
     const triageEndTime = Date.now();
     const safeFix = triageResult.summary.safeAutoFix;
     const proposeInPr = triageResult.summary.proposeInPr || 0;
@@ -222,7 +254,11 @@ export async function runPipeline(repositoryPath, options = {}) {
   let fixResult;
   await log(createLogEntry(runId, 'agent_started', 'fixer', 'started', repositoryPath, mode, null, 'Fixer started.'));
   try {
-    fixResult = await fixRepository(safeRepositoryPath, applySafe);
+    if (triageResult.tasks.length) {
+      await think('fixer', 'Propose the exact fix plan for these tasks, building on Scout and Triager thoughts. Only README typo fixes to existing scripts may be applied.',
+        { tasks: triageResult.tasks.map((t) => ({ command: t.command, decision: t.decision, proposedAction: t.proposedAction })), mode });
+    }
+    fixResult = await fixRepository(safeRepositoryPath, applySafe, { decisionOverrides });
     const fixEndTime = Date.now();
     const actionDesc = applySafe ? (fixResult.summary.applied > 0 ? 'Applied' : 'No changes applied') : 'Dry-run';
     const fixSummary = `${actionDesc} planned ${fixResult.summary.planned} changes, applied ${fixResult.summary.applied}, skipped ${fixResult.summary.skipped}.`;
@@ -257,7 +293,11 @@ export async function runPipeline(repositoryPath, options = {}) {
   let verifierResult;
   await log(createLogEntry(runId, 'agent_started', 'verifier', 'started', repositoryPath, mode, null, 'Verifier started.'));
   try {
-    verifierResult = await verifyRepository(safeRepositoryPath, runTests);
+    verifierResult = await verifyRepository(safeRepositoryPath, runTests, { decisionOverrides });
+    if (triageResult.tasks.length) {
+      await think('verifier', 'Review the deterministic verification result and previous thoughts. You cannot change the verified status.',
+        { verifierStatus: verifierResult.status, missingCommands: verifierResult.missingCommands, checks: verifierResult.checks, fixSummary: fixResult.summary });
+    }
     const verifierEndTime = Date.now();
     let verifierSummary = '';
     if (verifierResult.status === 'passed') verifierSummary = 'Repository is clean and verified.';
@@ -302,7 +342,10 @@ export async function runPipeline(repositoryPath, options = {}) {
       verifierResult,
       timeline
     };
+    const reporterThought = await think('reporter', 'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful.',
+      { status: verifierResult.status, mode, triageSummary: triageResult.summary, fixSummary: fixResult.summary, missing: scoutResult.missing });
     reportResult = await generateReport(safeRepositoryPath, false, precomputed, mode);
+    reportResult.aiSummary = validSpokenSummary(reporterThought?.summary);
     const reporterEndTime = Date.now();
     timeline.push({
       agent: 'reporter',
@@ -362,7 +405,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       fixer: fixResult
     }
   };
-  const spokenSummary = generateSpokenSummary(fullResult);
+  const spokenSummary = reportResult.aiSummary || generateSpokenSummary(fullResult);
   
   // Update markdown with run info and spoken summary
   let finalMarkdown = reportResult.markdown;
@@ -374,7 +417,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   // Add spoken summary section before Safety
   finalMarkdown = finalMarkdown.replace(
     `## Safety`,
-    `## Spoken summary\n${spokenSummary}\n\n## Safety`
+    `## Spoken summary\n${spokenSummary}\n\n${formatAiThoughts(aiThoughts, aiStatus())}\n## Safety`
   );
   
   let pullRequest = null;
@@ -409,6 +452,8 @@ export async function runPipeline(repositoryPath, options = {}) {
     runId,
     logPath: logFilePath,
     spokenSummary,
+    aiThoughts,
+    aiStatus: aiStatus(),
     timeline,
     results: {
       scout: scoutResult,

@@ -137,7 +137,7 @@ export async function runNightShift(options = {}) {
   let provider = null;
   let modelName = 'echo';
   try {
-    provider = createProviderFromModel('ollama:qwen2.5:3b', {
+    provider = createProviderFromModel(`ollama:${process.env.MARIGOLD_OLLAMA_MODEL || 'qwen2.5:3b'}`, {
       baseUrl: process.env.OLLAMA_URL || 'http://localhost:11434'
     });
     modelName = 'ollama:qwen2.5:3b';
@@ -174,7 +174,8 @@ export async function runNightShift(options = {}) {
   const pipelineResult = await runPipeline(repositoryPath, {
     applySafe: createPr || !dryRun,
     createPr,
-    runTests: false
+    runTests: false,
+    ai: options.ai, aiBrain: options.aiBrain, aiHost: options.aiHost, aiModel: options.aiModel
   });
 
   // Pass input to real Omega flow to verify Omega agent flow runner

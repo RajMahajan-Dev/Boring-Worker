@@ -1,0 +1,157 @@
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createAiBrain, parseAiJson, applyAiSafety } from './ai-brain.js';
+import { runPipeline } from './pipeline.js';
+import { runContinuous } from './continuous.js';
+
+const jsonResponse = (content) => ({
+  ok: true, status: 200,
+  json: async () => ({ message: { content: typeof content === 'string' ? content : JSON.stringify(content) } })
+});
+
+async function tempRepo(readme, scripts) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-test-'));
+  await fs.writeFile(path.join(dir, 'README.md'), readme);
+  await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ scripts }));
+  return dir;
+}
+
+function stubBrain(decisions = {}) {
+  const calls = [];
+  return {
+    enabled: true, available: true, model: 'stub-model', host: 'stub://ollama', calls,
+    async ensure() { return true; },
+    async think({ agent, previousThoughts }) {
+      calls.push({ agent, previous: previousThoughts.map((t) => t.agent) });
+      const d = decisions[agent] || {};
+      return {
+        ok: true, agent, model: 'stub-model',
+        thought: `${agent} thought building on ${previousThoughts.length} previous`,
+        decision: d.decision ?? 'accepted', confidence: 0.9,
+        summary: agent === 'reporter' ? 'Marigold finished. AI agents solved the queue and verified the result.' : null,
+        tasks: d.tasks || []
+      };
+    }
+  };
+}
+
+test('ai-brain: think parses plain JSON from Ollama chat', async () => {
+  const brain = createAiBrain({ fetchImpl: async (url, init) => {
+    assert.ok(url.endsWith('/api/chat'));
+    const body = JSON.parse(init.body);
+    assert.strictEqual(body.model, 'qwen2.5:3b');
+    assert.strictEqual(body.stream, false);
+    assert.strictEqual(body.options.temperature, 0.2);
+    return jsonResponse({ thought: 'tests looks like a typo of test', decision: 'safe_auto_fix', confidence: 0.8 });
+  } });
+  const r = await brain.think({ agent: 'triager', task: 'classify tests', context: {}, previousThoughts: [] });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.decision, 'safe_auto_fix');
+  assert.ok(r.thought.includes('typo'));
+});
+
+test('ai-brain: fenced JSON and prose-wrapped JSON parse', async () => {
+  assert.deepStrictEqual(parseAiJson('```json\n{"thought":"x"}\n```'), { thought: 'x' });
+  const brain = createAiBrain({ fetchImpl: async () => jsonResponse('Here is my answer: {"thought":"fenced ok","decision":"propose_in_pr","confidence":0.5} hope that helps') });
+  const r = await brain.think({ agent: 'scout', task: 't', context: {}, previousThoughts: [] });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.decision, 'propose_in_pr');
+});
+
+test('ai-brain: error, invalid JSON, and timeout all fall back, never throw', async () => {
+  const errBrain = createAiBrain({ fetchImpl: async () => { throw new Error('ECONNREFUSED'); } });
+  assert.strictEqual((await errBrain.think({ agent: 'scout', task: 't' })).fallback, true);
+
+  const badBrain = createAiBrain({ fetchImpl: async () => jsonResponse('not json at all') });
+  assert.strictEqual((await badBrain.think({ agent: 'scout', task: 't' })).fallback, true);
+
+  const slowBrain = createAiBrain({ aiTimeoutMs: 30, fetchImpl: (url, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  }) });
+  const slow = await slowBrain.think({ agent: 'scout', task: 't' });
+  assert.strictEqual(slow.fallback, true);
+  assert.ok(slow.reason.includes('timed out'));
+});
+
+test('ai-brain: health check reports unavailable and missing model', async () => {
+  const down = createAiBrain({ aiHealthTimeoutMs: 100, fetchImpl: async () => { throw new Error('refused'); } });
+  assert.strictEqual(await down.ensure(), false);
+  assert.ok(down.unavailableReason.includes('ollama serve'));
+
+  const noModel = createAiBrain({ fetchImpl: async () => ({ ok: true, json: async () => ({ models: [{ name: 'llama3:latest' }] }) }) });
+  assert.strictEqual(await noModel.ensure(), false);
+  assert.ok(noModel.unavailableReason.includes('ollama pull qwen2.5:3b'));
+
+  const ready = createAiBrain({ fetchImpl: async () => ({ ok: true, json: async () => ({ models: [{ name: 'qwen2.5:3b' }] }) }) });
+  assert.strictEqual(await ready.ensure(), true);
+});
+
+test('safety: AI can never override risky or upgrade unknown; safer wins on safe', () => {
+  assert.strictEqual(applyAiSafety('deploy', 'extreme_human_approval', 'safe_auto_fix'), 'extreme_human_approval');
+  assert.strictEqual(applyAiSafety('demo', 'propose_in_pr', 'safe_auto_fix'), 'propose_in_pr');
+  assert.strictEqual(applyAiSafety('tests', 'safe_auto_fix', 'propose_in_pr'), 'propose_in_pr');
+  assert.strictEqual(applyAiSafety('tests', 'safe_auto_fix', 'safe_auto_fix'), 'safe_auto_fix');
+});
+
+test('pipeline: AI handoff chain scout->triager->fixer->verifier->reporter with previous thoughts', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const brain = stubBrain({ triager: { tasks: [{ command: 'tests', decision: 'safe_auto_fix' }] } });
+  const events = [];
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs'), onEvent: (e) => events.push(e) });
+  assert.strictEqual(result.status, 'passed');
+  assert.deepStrictEqual(result.aiThoughts.map((t) => t.agent), ['scout', 'triager', 'fixer', 'verifier', 'reporter']);
+  assert.deepStrictEqual(brain.calls.map((c) => c.previous.length), [0, 1, 2, 3, 4]);
+  assert.ok(events.some((e) => e.event === 'ai_thought' && e.agent === 'triager'));
+  assert.ok(result.markdown.includes('AI agent thoughts'));
+  assert.ok(result.spokenSummary.includes('AI agents solved'));
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('pipeline: AI downgrade safe->propose is enforced, nothing applied', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const brain = stubBrain({ triager: { tasks: [{ command: 'tests', decision: 'propose_in_pr' }] } });
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs') });
+  assert.strictEqual(result.status, 'pr_ready');
+  assert.strictEqual(result.summary.appliedChanges, 0);
+  assert.ok((await fs.readFile(path.join(dir, 'README.md'), 'utf8')).includes('npm run tests'));
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('pipeline: AI saying safe for deploy still blocked extreme', async () => {
+  const dir = await tempRepo('Run npm run deploy.', { test: 'x' });
+  const brain = stubBrain({ triager: { tasks: [{ command: 'deploy', decision: 'safe_auto_fix' }] } });
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs') });
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.summary.extremeHumanApproval, 1);
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('pipeline: Ollama unreachable falls back deterministic, still solves', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const result = await runPipeline(dir, {
+    applySafe: true, logDir: path.join(dir, '_logs'),
+    aiFetch: async () => { throw new Error('refused'); }
+  });
+  assert.strictEqual(result.status, 'passed');
+  assert.strictEqual(result.aiThoughts.length, 0);
+  assert.strictEqual(result.aiStatus.available, false);
+  assert.ok(result.markdown.includes('AI unavailable'));
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('continuous: AI chain per task, heartbeat never calls AI', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const brain = stubBrain({ triager: { tasks: [{ command: 'tests', decision: 'safe_auto_fix' }] } });
+  const result = await runContinuous({
+    repositoryPath: dir, applySafe: true, durationMs: 900, quiet: true, heartbeatMs: 150, debounceMs: 50,
+    runsDir: path.join(dir, '_runs'), logsDir: path.join(dir, '_logs'), aiBrain: brain, sync: false
+  });
+  assert.strictEqual(result.status, 'passed');
+  assert.deepStrictEqual(result.aiThoughts.map((t) => t.agent), ['scout', 'triager', 'fixer', 'verifier', 'reporter']);
+  assert.strictEqual(brain.calls.length, 5, 'heartbeat rescans must not call AI');
+  assert.ok(result.markdown.includes('AI agent thoughts'));
+  await fs.rm(dir, { recursive: true, force: true });
+});

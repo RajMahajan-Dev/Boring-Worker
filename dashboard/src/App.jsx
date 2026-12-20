@@ -10,7 +10,7 @@ import AnimatedThemeToggler from './components/AnimatedThemeToggler'
 import RubberSegment from './components/RubberSegment'
 const LiquidChrome = lazy(() => import('./components/LiquidChrome'))
 const AnimatedContent = lazy(() => import('./components/AnimatedContent'))
-import { DEFAULT_REPOSITORY, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary, filterLogs } from './runState.js'
+import { DEFAULT_REPOSITORY, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary, filterLogs, deriveRepoStatus, deriveFlowState, deriveInsights } from './runState.js'
 
 const AGENTS = [
   { id: 'scout', name: 'Scout', color: '#7cc7ff', initials: 'SC', about: 'Sniffs README commands. Missing one? I flag it, fast.' },
@@ -68,6 +68,141 @@ const Panel = memo(function Panel({ title, children, full = false, action = null
   )
 })
 
+
+const FLOW_NODES = [
+  { id: 'heartbeat', name: 'Heartbeat', sub: 'checks origin' },
+  { id: 'router', name: 'Marigold Router', sub: 'dispatches one by one' },
+  { id: 'scout', name: 'Scout', sub: 'finds drift' },
+  { id: 'triager', name: 'Triager', sub: 'AI classifies' },
+  { id: 'fixer', name: 'Fixer', sub: 'safe fix only' },
+  { id: 'verifier', name: 'Verifier', sub: 'rechecks truth' },
+  { id: 'reporter', name: 'Reporter', sub: 'morning story' },
+  { id: 'pr', name: 'PR', sub: 'maintainer reviews' }
+]
+
+function HeartbeatFlow({ flow }) {
+  const activeIdx = FLOW_NODES.findIndex((n) => n.id === flow.active)
+  return (
+    <div className={`heartbeat-flow ${flow.dispatching ? 'dispatching' : 'idle'}`} aria-label="Heartbeat to Router to agents flow">
+      {FLOW_NODES.map((node, i) => (
+        <React.Fragment key={node.id}>
+          {i > 0 && (
+            <span className={`flow-link ${i <= activeIdx ? 'lit' : ''}`} aria-hidden="true">
+              <span key={flow.lastEvent?.timestamp || 'idle'} className="flow-pulse" style={{ animationDelay: `${i * 0.12}s` }} />
+            </span>
+          )}
+          <div className={`flow-node ${node.id === flow.active ? 'active' : ''} ${node.id === 'heartbeat' ? 'heartbeat-node' : ''} ${node.id === 'router' ? 'router-node' : ''}`}>
+            {node.id === 'heartbeat' && <span className="heartbeat-ring" aria-hidden="true" />}
+            <strong>{node.name}</strong>
+            <span>{node.sub}</span>
+          </div>
+        </React.Fragment>
+      ))}
+      <p className="flow-caption">
+        {flow.lastEvent
+          ? `Last real event: ${String(flow.lastEvent.event).replace(/_/g, ' ')} · ${new Date(flow.lastEvent.timestamp).toLocaleTimeString()}${flow.lastHeartbeat ? ` · last heartbeat ${new Date(flow.lastHeartbeat).toLocaleTimeString()}` : ''}`
+          : 'Idle pulse. Start Continuous Mode; every heartbeat, sync, AI thought and task will light this path.'}
+      </p>
+    </div>
+  )
+}
+
+function InsightsChart({ insights }) {
+  const pts = insights.points
+  const W = 640; const H = 180; const PAD = 28
+  const maxY = Math.max(1, ...pts.map((p) => Math.max(p.solved, p.heartbeats, p.queue)))
+  const minT = pts.length ? pts[0].t : 0
+  const maxT = pts.length ? Math.max(pts[pts.length - 1].t, minT + 1) : 1
+  const xy = (p, key) => [PAD + ((p.t - minT) / (maxT - minT)) * (W - PAD * 2), H - PAD - (p[key] / maxY) * (H - PAD * 2)]
+  const line = (key) => pts.map((p) => xy(p, key).join(',')).join(' ')
+  const fmtUptime = (ms) => ms == null ? '—' : ms < 60000 ? `${Math.round(ms / 1000)}s` : ms < 3600000 ? `${Math.round(ms / 60000)}m` : `${(ms / 3600000).toFixed(1)}h`
+  return (
+    <div className="insights">
+      {pts.length > 1 ? (
+        <svg className="insights-chart" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Tasks solved, heartbeat checks and queue over time">
+          {[0.25, 0.5, 0.75, 1].map((f) => <line key={f} x1={PAD} x2={W - PAD} y1={H - PAD - f * (H - PAD * 2)} y2={H - PAD - f * (H - PAD * 2)} className="chart-grid" />)}
+          <polyline points={line('heartbeats')} className="chart-line heartbeats" />
+          <polyline points={line('queue')} className="chart-line queue" />
+          <polyline points={line('solved')} className="chart-line solved" />
+          {pts.map((p, i) => { const [x, y] = xy(p, 'solved'); return <circle key={i} cx={x} cy={y} r="3.5" className="chart-dot" /> })}
+          <text x={PAD} y={H - 6} className="chart-label">{new Date(minT).toLocaleTimeString()}</text>
+          <text x={W - PAD} y={H - 6} textAnchor="end" className="chart-label">{new Date(maxT).toLocaleTimeString()}</text>
+        </svg>
+      ) : <p className="empty-state">Graph appears from real heartbeat/task events once Continuous Mode runs.</p>}
+      <div className="chart-legend"><span className="lg solved">Tasks solved</span><span className="lg heartbeats">Heartbeat checks</span><span className="lg queue">Queue</span></div>
+      <div className="insight-stats">
+        <div><span>Last sync</span><strong>{insights.lastSync ? new Date(insights.lastSync).toLocaleTimeString() : '—'}</strong></div>
+        <div><span>Commits pulled</span><strong>{insights.commitsPulled}</strong></div>
+        <div><span>Tasks solved</span><strong>{insights.tasksSolved}</strong></div>
+        <div><span>AI thoughts</span><strong>{insights.aiThoughts}</strong></div>
+        <div><span>PR status</span><strong>{insights.prStatus}</strong></div>
+        <div><span>Uptime</span><strong>{fmtUptime(insights.uptimeMs)}</strong></div>
+      </div>
+    </div>
+  )
+}
+
+
+const AGENT_DOT = { scout: '#7cc7ff', triager: '#c4a7ff', fixer: '#7fe0a8', verifier: '#ffd97a', reporter: '#ffb3ab', router: '#ffd23f', human: '#fb7185' }
+function humanLine(e) {
+  const cmd = e.command ? ` ${e.command}` : ''
+  switch (e.event) {
+    case 'heartbeat': return { who: 'router', text: /Paused/.test(e.summary || '') ? 'Router: paused, heartbeat alive' : 'Router: no new commits, repo clean' }
+    case 'remote_update': return { who: 'router', text: 'Router: new commit detected, dispatching agents' }
+    case 'sync_blocked': return { who: 'router', text: 'Router: sync blocked, your changes are safe' }
+    case 'file_changed': return { who: 'router', text: 'Router: file changed, solving now' }
+    case 'ai_available': return { who: 'router', text: 'Router: Ollama AI brain ready' }
+    case 'ai_unavailable': return { who: 'router', text: 'Router: AI unavailable, safety pipeline continues' }
+    case 'ai_thought': return { who: e.agent || 'router', text: `${cap(e.agent)} is thinking with AI and handing over` }
+    case 'agent_started': return { who: e.agent, text: e.agent === 'scout' ? 'Scout is scanning README' : `${cap(e.agent)} started` }
+    case 'agent_completed': return { who: e.agent, text: `${cap(e.agent)} finished: ${short(e.summary)}` }
+    case 'queue_created': return { who: 'router', text: e.queue?.length ? `Router queued: ${e.queue.join(' → ')}` : 'Router: queue empty, watching' }
+    case 'task_started': return { who: 'fixer', text: `Fixer is solving${cmd}` }
+    case 'task_completed': return { who: 'fixer', text: `Fixer solved${cmd}` }
+    case 'task_proposed': return { who: 'reporter', text: `Reporter proposed${cmd} in a PR` }
+    case 'task_blocked': return { who: 'triager', text: `Triager stopped risky${cmd}, needs you` }
+    case 'pull_request': return { who: 'reporter', text: e.status === 'pr_updated' ? 'Reporter updated the PR' : e.status === 'pr_created' ? 'Reporter created the PR' : 'Reporter prepared the PR branch' }
+    case 'paused': return { who: 'router', text: 'Router: paused from dashboard' }
+    case 'resumed': return { who: 'router', text: 'Router: resumed' }
+    case 'run_started': return { who: 'router', text: 'Marigold started the night shift' }
+    case 'run_completed': return { who: 'reporter', text: 'Reporter: run finished, morning report ready' }
+    case 'run_stopped': return { who: 'router', text: 'Marigold stopped, checkpoint saved' }
+    case 'watch_started': return { who: 'router', text: 'Router: watching for new commits' }
+    default: return { who: e.agent || 'router', text: short(e.summary) || String(e.event || '').replace(/_/g, ' ') }
+  }
+}
+function cap(v) { return v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Router' }
+function short(v) { const t = String(v || ''); return t.length > 90 ? `${t.slice(0, 90)}…` : t }
+
+function LiveActivity({ events }) {
+  const last = events.slice(-6)
+  return (
+    <a className="live-activity" href="#/logs" aria-label="Open full live logs">
+      {last.length ? (<>
+        <span className="petal-line" aria-hidden="true">
+          {last.map((e, i) => {
+            const line = humanLine(e)
+            return <span key={`${e.timestamp}-${i}`} className={`petal ${i === last.length - 1 ? 'latest' : ''}`} style={{ '--petal': AGENT_DOT[line.who] || '#ffd23f' }} title={line.text} />
+          })}
+        </span>
+        <span className="live-lines">
+          {last.slice(-3).map((e, i) => {
+            const line = humanLine(e)
+            return (
+              <span key={`${e.timestamp}-l${i}`} className="live-line">
+                <span className="live-dot" style={{ background: AGENT_DOT[line.who] || '#ffd23f' }} />
+                <span className="live-text">{line.text}</span>
+                <span className="live-time">{new Date(e.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+              </span>
+            )
+          })}
+        </span>
+        <span className="live-more">Full logs →</span>
+      </>) : <span className="live-text">Quiet for now. Start Continuous Mode and Marigold will narrate here, simply.</span>}
+    </a>
+  )
+}
+
 export default function App() {
   const [repositoryPath, setRepositoryPath] = useState(DEFAULT_REPOSITORY)
   const [logTab, setLogTab] = useState('logs')
@@ -88,6 +223,10 @@ export default function App() {
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [lastRefresh, setLastRefresh] = useState(null)
   const [selectedAgent, setSelectedAgent] = useState(null)
+  const [control, setControl] = useState(null)
+  const [hours, setHours] = useState(6)
+  const [prToggle, setPrToggle] = useState(true)
+  const [controlMsg, setControlMsg] = useState('')
   const [theme, setTheme] = useState(() => {
     try {
       const storedTheme = localStorage.getItem('boring-worker-theme')
@@ -110,6 +249,7 @@ export default function App() {
       const runs = (data.runs || []).filter((r) => r.repositoryPath && !/temp|pipeline-test/i.test(r.repositoryPath))
       setRunHistory(runs)
       setContinuousState(data.continuousState || null)
+      fetch('/api/control/status').then((r) => r.ok ? r.json() : null).then((c) => c && setControl(c)).catch(() => {})
       setLastRefresh(new Date())
       if (!runningRef.current) {
         if (data.latestResult) { const normalized = normalizeLegacyResult(data.latestResult); setPipelineResult((prev) => (prev?.runId === normalized.runId && prev?.status === normalized.status ? prev : normalized)) }
@@ -162,6 +302,19 @@ export default function App() {
     } finally { setIsRunning(false); runningRef.current = false; refresh() }
   }
 
+  const sendControl = async (action) => {
+    if (action === 'scan_now' && !control?.running) { runPipeline(); return }
+    try {
+      const res = await fetch('/api/control', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, hours: Number(hours), createPr: prToggle, repositoryPath })
+      })
+      const data = await res.json().catch(() => ({}))
+      setControlMsg(data.message || data.error || `${action} sent.`)
+    } catch (err) { setControlMsg(`Control failed: ${err.message}`) }
+    setTimeout(refresh, 700)
+  }
+
   const playAudio = () => {
     if (!pipelineResult?.spokenSummary || !('speechSynthesis' in window)) return
     window.speechSynthesis.cancel()
@@ -191,12 +344,15 @@ export default function App() {
   const thoughtSteps = useMemo(() => liveEvents.length ? liveEvents.slice(-8).map((e) => `${e.agent || 'router'}: ${e.summary || e.event}`) : (pipelineResult?.timeline || []).map((t) => `${t.agent}: ${t.summary}`), [liveEvents, pipelineResult])
   const logItems = useMemo(() => filteredEvents.slice(-50).reverse().map((event, i) => ({ id: `${event.runId}-${event.timestamp}-${i}`, event })), [filteredEvents])
   const historyItems = useMemo(() => runHistory.slice(0, 50).map((run) => ({ id: run.runId + run.startedAt, run })), [runHistory])
+  const repoStatus = useMemo(() => deriveRepoStatus(liveEvents, continuousState, pipelineResult), [liveEvents, continuousState, pipelineResult])
+  const flow = useMemo(() => deriveFlowState(liveEvents, continuousState), [liveEvents, continuousState])
+  const insights = useMemo(() => deriveInsights(liveEvents, continuousState, pipelineResult), [liveEvents, continuousState, pipelineResult])
 
   return (
     <div className="app">
       <div className="liquid-chrome-bg" aria-hidden="true">
         <Suspense fallback={null}>
-          <LiquidChrome color={theme === 'light' ? '#fff6cf' : '#c084fc'} speed={0.12} amplitude={0.18} detail={2} thickness={1.1} interactive rippleStrength={0.6} rippleSize={0.8} exposure={theme === 'light' ? 1.05 : 1.25} lightMode={theme === 'light'} maxDevicePixelRatio={1} />
+          <LiquidChrome color={theme === 'light' ? '#fff6cf' : '#c084fc'} speed={0.14} amplitude={0.24} detail={5} thickness={0.55} interactive rippleStrength={0.7} rippleSize={0.55} exposure={theme === 'light' ? 1.15 : 1.45} lightMode={theme === 'light'} maxDevicePixelRatio={1} />
         </Suspense>
         <div className="liquid-chrome-overlay" />
       </div>
@@ -204,15 +360,12 @@ export default function App() {
         <header className="header">
           <div className="header-left">
             <p className="eyebrow">WeMakeDevs Night Shift</p>
-            <h1 className="brand"><MarigoldMark />Marigold</h1>
+            <h1 className="brand"><MarigoldMark /><span className="wordmark">Marigold</span></h1>
             <span className="subtitle">Marigold fixes your repo at night. Wake up to a PR.</span>
           </div>
           <div className="controls">
             <label className="repo-label" htmlFor="repo-path">Repository</label>
-            <input id="repo-path" className="repo-input" value={repositoryPath} onChange={(e) => setRepositoryPath(e.target.value)} disabled={isRunning} placeholder="." aria-label="Repository path inside project root" />
-            <button className="btn btn-primary" onClick={runPipeline} disabled={isRunning}>{isRunning ? 'Running...' : 'Run Night Shift'}</button>
-            <span className="dry-run-badge">PR review · dry-run</span>
-            <span className={`status-badge ${status}`}>{statusLabel}</span>
+            <input id="repo-path" className="repo-input" value={repositoryPath === '.' ? '' : repositoryPath} onChange={(e) => setRepositoryPath(e.target.value || '.')} disabled={isRunning} placeholder="Boring-Worker (current repo)" title="Current repository root. Type a relative path inside the project to target another folder." aria-label="Repository: current repo root, or a relative path inside the project" />
             <AnimatedThemeToggler theme={theme} onToggle={setTheme} />
             <SignalOrb state={signalOrbState} size={36} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
           </div>
@@ -227,18 +380,43 @@ export default function App() {
             aria-label="Dashboard pages" />
         </nav>
 
+        <div className="run-controls" aria-label="Continuous Mode controls">
+          <label>Hours
+            <select value={hours} onChange={(e) => setHours(e.target.value)} disabled={control?.running} aria-label="Continuous run hours">
+              {[1, 3, 6, 12].map((h) => <option key={h} value={h}>{h}h</option>)}
+            </select>
+          </label>
+          <label className="pr-toggle"><input type="checkbox" checked={prToggle} onChange={(e) => setPrToggle(e.target.checked)} disabled={control?.running} /> PR mode</label>
+          <button className="btn btn-primary" onClick={() => sendControl('start')} disabled={Boolean(control?.running)}>Start Continuous</button>
+          <button className="btn btn-secondary" onClick={() => sendControl('pause')} disabled={!control?.running || control?.paused}>Pause</button>
+          <button className="btn btn-secondary" onClick={() => sendControl('resume')} disabled={!control?.running || !control?.paused}>Resume</button>
+          <button className="btn btn-secondary" onClick={() => sendControl('stop')} disabled={!control?.running}>Stop</button>
+          <button className="btn btn-secondary" onClick={() => sendControl('sync_now')} disabled={!control?.running}>Sync Now</button>
+          <button className="btn btn-secondary" onClick={() => sendControl('scan_now')} disabled={isRunning}>{isRunning ? 'Scanning...' : 'Scan Now'}</button>
+          <button className="btn btn-secondary" onClick={() => sendControl('create_pr')} disabled={!control?.running}>Create PR Now</button>
+          <span className="control-state">{controlMsg || (control?.running ? `${control.paused ? 'Paused' : 'Running'}${control.pid ? ` · pid ${control.pid}` : ''}${control.currentTask ? ` · solving ${control.currentTask}` : ''}` : 'Continuous Mode not running')}</span>
+        </div>
+
         <div key={route} className="page-transition">
         {route === 'overview' ? (<>
-        <Suspense fallback={null}><AnimatedContent className="live-strip" distance={40} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once aria-label="Latest run summary">
-          <div><span>Latest run</span><strong>{latest.runId ? String(latest.runId).slice(0, 12) : 'No run yet'}</strong></div>
-          <div><span>Repository</span><strong>{latest.repositoryPath || '—'}</strong></div>
-          <div><span>Queue</span><strong>{latest.queue.length ? latest.queue.join(' → ') : 'Empty'}</strong></div>
-          <div><span>Solved · Planned · PR</span><strong>{latest.counts.solved} · {latest.counts.planned} · {latest.counts.proposed || 0}</strong></div>
-          <div><span>Watch</span><strong>{latest.watchState || 'Off'}</strong></div>
-          <div><span>Last event</span><strong>{latest.lastEvent ? `${String(latest.lastEvent.event).replace(/_/g, ' ')} · ${new Date(latest.lastEvent.timestamp).toLocaleTimeString()}` : '—'}</strong></div>
-        </AnimatedContent></Suspense>
+        <section className={`repo-status ${repoStatus.kind}`} aria-label="Repository status">
+          <div>
+            <span className="repo-status-label">Repository status</span>
+            <strong>{repoStatus.label}</strong>
+            <p>{repoStatus.detail}</p>
+          </div>
+          <SignalOrb state={repoStatus.kind === 'solving' ? 'thinking' : 'idle'} size={52} color={repoStatus.kind === 'extreme' ? '#fb7185' : repoStatus.kind === 'solving' ? '#e879f9' : '#4ade80'} ariaLabel={repoStatus.label} />
+        </section>
 
         <main className="main-content">
+          <Panel theme={theme} title="Heartbeat → Router → Agents" full spotlight="#ffd23f">
+            <HeartbeatFlow flow={flow} />
+          </Panel>
+
+          <Panel theme={theme} title="Insights" full spotlight="#7fe0a8">
+            <InsightsChart insights={insights} />
+          </Panel>
+
           <Panel theme={theme} title="Live Communication Map" full spotlight="#d8c2ff" detailsHref="#/agents">
             <div className="communication-map">
               <AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: `${agentStates[a.id].label} — ${a.about}` }))} value={activeAgent} label="Marigold" width={1040} spacing={14} duration={720} showTasks colored onChange={setSelectedAgent} />
@@ -253,44 +431,35 @@ export default function App() {
             </div>
           </Panel>
 
-          <Panel theme={theme} title="Live Activity Trace" detailsHref="#/logs">
-            {thoughtSteps.length ? (
-              <ThoughtLine label="Agents working" doneLabel={status === 'passed' ? 'Repository clean' : 'Pipeline complete'} steps={thoughtSteps} working={isRunning || continuousState?.status === 'running'} elapsed={pipelineResult?.durationMs} showTimer />
-            ) : <p className="empty-state">Ready. Run Night Shift or start Continuous Mode; real agent events will appear here.</p>}
+          <Panel theme={theme} title="Live Activity" detailsHref="#/logs">
+            <LiveActivity events={liveEvents} />
           </Panel>
 
-          <Panel theme={theme} title="Approval" spotlight="#ffd97a" detailsHref="#/decisions">
-            {decisionPanel ? (
-              <div className="approval-card extreme">
-                <p className="approval-title">Extreme case</p>
-                <p><strong>npm run {decisionPanel.command}</strong> is risky. Nothing runs without you.</p>
-                <div className="approval-actions">
-                  <button className="btn btn-secondary" onClick={() => handleDecision('deny')}>Deny</button>
-                  <button className="btn btn-primary" onClick={() => handleDecision('allow')}>Allow</button>
-                </div>
-              </div>
-            ) : (
-              <div className="approval-card">
-                <p className="approval-title">No approval needed</p>
-                <p>PR review handles it. Maintainer checks before merging.</p>
-              </div>
-            )}
-          </Panel>
+          {decisionPanel && (
+            <div className="approval-banner" role="alert">
+              <span><strong>Extreme approval needed:</strong> npm run {decisionPanel.command} is risky. Nothing runs without you.</span>
+              <span className="approval-banner-actions">
+                <button className="btn btn-secondary" onClick={() => handleDecision('deny')}>Reject</button>
+                <button className="btn btn-primary" onClick={() => handleDecision('allow')}>Approve</button>
+                <a className="view-details" href="#/decisions">Details</a>
+              </span>
+            </div>
+          )}
 
-          <Panel theme={theme} title="Agent Status — click a card" full detailsHref="#/agents">
+          <Panel theme={theme} title="Agent Status" full detailsHref="#/agents">
             <Suspense fallback={null}><AnimatedContent className="agent-cards" distance={60} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once>
               {AGENTS.map((agent, idx) => {
                 const state = agentStates[agent.id]
                 return (
-                  <TiltedCard key={agent.id} captionText={`${agent.name}: click to flip`}
+                  <TiltedCard key={agent.id} captionText={agent.name}
                     containerWidth="100%" containerHeight="158px" imageWidth="100%" imageHeight="158px"
                     rotateAmplitude={10} scaleOnHover={1.02} glare={0.55} shadow={0.65}
                     showTooltip flipOnClick gyroscope={false} trackWindow={false} floating={false}
                     intro={false} radius={18} perspective={900} smoothness={0.65} parallax={0.7}
-                    altText={`${agent.name} agent status. Click to see what ${agent.name} does.`}
+                    altText={`${agent.name} agent status.`}
                     backContent={(
                       <div className="tilt-face tilt-back">
-                        <div className="agent-card-header"><strong>{agent.name}</strong><span className="hint">Click to return</span></div>
+                        <div className="agent-card-header"><strong>{agent.name}</strong></div>
                         <p>{agent.about}</p>
                         <p className="tilt-task">{state.label}</p>
                       </div>
@@ -303,7 +472,6 @@ export default function App() {
                         </div>
                         <p className="tilt-status">{state.label}</p>
                         <p className="tilt-action">{state.action}</p>
-                        <span className="hint">Click to see what I do</span>
                       </div>
                     </TiltedCardLayer>
                   </TiltedCard>
@@ -312,57 +480,9 @@ export default function App() {
             </AnimatedContent></Suspense>
           </Panel>
 
-          <Panel theme={theme} title="Activity" action={(
-            <div className="filter-buttons">
-              <button className={`filter-btn ${logTab === 'logs' ? 'active' : ''}`} onClick={() => setLogTab('logs')}>Logs</button>
-              <button className={`filter-btn ${logTab === 'history' ? 'active' : ''}`} onClick={() => setLogTab('history')}>History</button>
-              <button className="filter-btn" onClick={() => setExpanded(logTab)}>Expand</button>
-            </div>
-          )}>
-            {logTab === 'logs' ? (
-              logItems.length ? (
-                <div className="compact-list">{logItems.slice(0, 5).map((item) => {
-                  const event = item.event
-                  return (
-                    <div key={item.id} className={`log-item ${event.decision || ''}`}>
-                      <div className="log-icon">{event.agent ? event.agent.charAt(0).toUpperCase() : 'NS'}</div>
-                      <div className="log-content">
-                        <div className="log-header">
-                          <span className="log-time">{new Date(event.timestamp).toLocaleTimeString()}</span>
-                          <span className="log-event">{String(event.event || '').replace(/_/g, ' ')}</span>
-                          {event.decision && <span className={`log-decision ${event.decision}`}>{event.decision}</span>}
-                        </div>
-                        <div className="log-message">{event.summary || event.message || ''}</div>
-                      </div>
-                    </div>
-                  )
-                })}</div>
-              ) : <p className="empty-state">No live events yet.</p>
-            ) : (
-              historyItems.length ? (
-                <div className="compact-list">{historyItems.slice(0, 5).map((item) => (
-                  <div key={item.id} className="history-item">
-                    <div className="history-info">
-                      <span className="history-id">{item.run.runId}</span>
-                      <div className="history-meta"><span>{new Date(item.run.startedAt).toLocaleString()}</span><span>{item.run.repositoryPath}</span><span>{item.run.mode}</span>{item.run.counts && <span>solved {item.run.counts.solved} · PR {item.run.counts.proposed || 0} · extreme {item.run.counts.blocked}</span>}</div>
-                    </div>
-                    <span className={`history-status ${item.run.finalStatus || 'running'}`}>{STATUS_LABELS[item.run.finalStatus] || item.run.finalStatus || 'running'}</span>
-                  </div>
-                ))}</div>
-              ) : <p className="empty-state">No runs recorded yet.</p>
-            )}
-          </Panel>
-
           <Panel theme={theme} title="Report & Audio" spotlight="#ffb3ab" detailsHref="#/report">
             {pipelineResult ? (
               <div className="report-compact">
-                <div className="meta-chips">
-                  <span>Run <strong>{String(pipelineResult.runId || '—').slice(0, 12)}</strong></span>
-                  <span>Mode <strong>{pipelineResult.mode || 'dry-run'}</strong></span>
-                  <span>Planned <strong>{pipelineResult.summary?.plannedChanges ?? pipelineResult.counts?.planned ?? 0}</strong></span>
-                  <span>Applied <strong>{pipelineResult.summary?.appliedChanges ?? pipelineResult.counts?.solved ?? 0}</strong></span>
-                  <span>PR <strong>{pipelineResult.pullRequest?.status || (pipelineResult.status === 'pr_ready' ? 'ready to propose' : '—')}</strong></span>
-                </div>
                 {pipelineResult.legacyRun && <p className="legacy-note">Legacy run from before PR policy — shown as PR ready. Run Night Shift again for a fresh result.</p>}
                 {pipelineResult.spokenSummary && <div className="spoken-summary">{pipelineResult.spokenSummary}</div>}
                 <div className="audio-controls">
@@ -418,14 +538,6 @@ export default function App() {
             {route === 'report' && (
               <div className="detail-card"><h2>Report &amp; Audio</h2>
                 {pipelineResult ? (<>
-                  <div className="meta-chips" style={{ marginBottom: '.7rem' }}>
-                    <span>Run <strong>{pipelineResult.runId || '—'}</strong></span>
-                    <span>Status <strong>{STATUS_LABELS[pipelineResult.status] || pipelineResult.status}</strong></span>
-                    <span>Mode <strong>{pipelineResult.mode || 'dry-run'}</strong></span>
-                    <span>Planned <strong>{pipelineResult.summary?.plannedChanges ?? pipelineResult.counts?.planned ?? 0}</strong></span>
-                    <span>Applied <strong>{pipelineResult.summary?.appliedChanges ?? pipelineResult.counts?.solved ?? 0}</strong></span>
-                    <span>PR <strong>{pipelineResult.pullRequest?.status || (pipelineResult.status === 'pr_ready' ? 'ready to propose' : '—')}</strong></span>
-                  </div>
                   {pipelineResult.spokenSummary && <div className="spoken-summary" style={{ WebkitLineClamp: 'unset', marginBottom: '.7rem' }}>{pipelineResult.spokenSummary}</div>}
                   <div className="audio-controls" style={{ marginBottom: '.7rem' }}>
                     <button className="btn btn-primary" onClick={playAudio} disabled={audioPlaying || !pipelineResult.spokenSummary}>{audioPlaying ? 'Playing...' : 'Play Audio'}</button>
@@ -499,7 +611,7 @@ export default function App() {
             </div>
           </div>
         )}
-        <footer className="footer"><span>Marigold — fixes your repo at night. Wake up to a PR.</span><a href="https://reactbits.dev" target="_blank" rel="noopener noreferrer">reactbits.dev</a></footer>
+        <footer className="footer"><span>Built by Raj Mahajan</span><span className="footer-links"><a href="https://www.linkedin.com/in/rajmahajan2151" target="_blank" rel="noopener noreferrer">LinkedIn</a><a href="https://github.com/RajMahajan-Dev" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://github.com/RajMahajan-Dev/Boring-Worker" target="_blank" rel="noopener noreferrer">Repository</a></span></footer>
       </div>
     </div>
   )

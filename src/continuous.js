@@ -8,6 +8,8 @@ import { fixSingleTask } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
+import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary } from './ai-brain.js';
+import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,6 +43,7 @@ function spoken(state, status) {
   if (status === 'blocked') return `Marigold continuous mode solved ${c.solved} safe tasks. Extreme case: human approval required for risky ${state.blocked.map((t) => t.command).join(', ')}.`;
   if (status === 'pr_ready') return `Marigold continuous mode solved ${c.solved} safe tasks and proposed ${(state.proposed || []).map((t) => t.command).join(', ')} in a pull request for maintainer review. No approval gate, no script invented.`;
   if (status === 'fix_pending') return `Marigold continuous mode planned ${c.planned} safe correction${c.planned === 1 ? '' : 's'} in dry-run and edited nothing. Review, then run with apply-safe.`;
+  if (status === 'stopped') return `Marigold continuous mode stopped from the dashboard after ${c.totalProcessed} tasks. Checkpoint saved; resume continues without repeating completed tasks.`;
   if (status === 'interrupted') return `Marigold continuous mode stopped after ${c.totalProcessed} tasks. Checkpoint saved. Resume continues from the next unfinished task.`;
   return 'Marigold continuous mode failed. Check the log and run again.';
 }
@@ -69,6 +72,7 @@ function markdown(state, status, summaryText) {
     '## Blocked, extreme human approval only',
     ...(state.blocked.length ? state.blocked.map((t) => `- npm run ${t.command}: ${t.reason}`) : ['- none']), '',
     '## Spoken summary', summaryText, '',
+    formatAiThoughts(state.aiThoughts || [], state.aiStatus),
     '## Safety',
     '- Safe tasks were solved sequentially, never on a fixed interval.',
     '- Only README.md typo corrections to one clear existing script were applied in apply-safe mode.',
@@ -88,6 +92,17 @@ class ContinuousRun {
     state.runId = safeRunId(state.runId);
     this.runDir = safeJoinInside(this.runsDir, state.runId);
     this.heartbeatMs = options.heartbeatMs ?? 60000;
+    this.brain = options.aiBrain || createAiBrain(options);
+    this.syncMs = options.syncMs ?? ((options.syncMinutes ?? 1) * 60000);
+    // Auto-sync pulls only in apply-safe / create-pr mode; dry-run never mutates.
+    this.syncEnabled = options.sync !== false && Boolean(state.createPr || state.applySafe);
+    this.syncUnavailableLogged = false;
+    state.aiThoughts ||= [];
+    state.sync ||= {};
+    this.controlFile = options.controlFile
+      ? (safeJoinInside(process.cwd(), options.controlFile) || options.controlFile)
+      : safeJoinInside(this.logsDir, 'control.json');
+    this.controlPollMs = options.controlPollMs ?? 500;
     this.debounceMs = options.debounceMs ?? 250;
     this.tasksThisSession = 0;
   }
@@ -102,6 +117,7 @@ class ContinuousRun {
       decision: fields.decision ?? null,
       fromAgent: fields.fromAgent ?? null, toAgent: fields.toAgent ?? null,
       task: fields.task ?? null, command: fields.command ?? null,
+      aiThought: fields.aiThought ?? null, model: fields.model ?? null,
       counts: continuousCounts(this.state),
       queue: this.state.queue.map((t) => t.command),
       currentTask: this.state.currentTask,
@@ -133,18 +149,171 @@ class ContinuousRun {
 
   processedKey(task) { return `${task.command}:${task.decision}`; }
 
+  aiStatus() {
+    return { enabled: this.brain.enabled !== false, available: this.brain.available, model: this.brain.model, host: this.brain.host, reason: this.brain.unavailableReason || null };
+  }
+
+  async ensureAi() {
+    if (this.brain.enabled === false) {
+      this.brain.available = false;
+      this.state.aiStatus = this.aiStatus();
+      await this.emit('ai_unavailable', { status: 'disabled', summary: 'AI disabled (--no-ai). Deterministic pipeline only.' });
+      return;
+    }
+    if (typeof this.brain.ensure === 'function') {
+      const available = await this.brain.ensure();
+      this.state.aiStatus = this.aiStatus();
+      await this.emit(available ? 'ai_available' : 'ai_unavailable', { status: available ? 'available' : 'fallback',
+        summary: available ? `Ollama AI brain ready: ${this.brain.model} at ${this.brain.host}. Agents hand thoughts to each other.` : `AI unavailable, deterministic fallback: ${this.brain.unavailableReason}` });
+    }
+  }
+
+  async think(agent, task, context) {
+    const entry = await collectThought(this.brain, this.state.aiThoughts, { agent, task, context }, async (evt) => {
+      if (evt.type === 'ai_thought') {
+        await this.emit('ai_thought', { agent, status: evt.decision || 'thought', aiThought: evt.thought, model: evt.model, decision: evt.decision,
+          summary: `${agent} AI thought (${evt.model}): ${evt.thought}` });
+      } else {
+        await this.emit('ai_unavailable', { agent, status: 'fallback', summary: `AI unavailable, deterministic fallback: ${evt.reason}` });
+      }
+    });
+    this.state.aiStatus = this.aiStatus();
+    return entry;
+  }
+
+  async ensurePrBranch() {
+    if (!this.state.createPr) return;
+    const root = await gitRootOf(this.state.repositoryPath);
+    if (!root) return;
+    const branch = await currentBranch(root);
+    if (this.state.prContext?.ok && branch === this.state.prContext.branch) return;
+    const ctx = await preparePrBranch(this.state.repositoryPath, this.state.runId);
+    if (ctx.ok) {
+      this.state.prContext = ctx;
+      await this.emit('pr_branch', { agent: 'fixer', status: 'prepared', summary: `PR branch ${ctx.branch} checked out. Agents never push to main.` });
+    }
+  }
+
+  /** Fetch origin; fast-forward/merge new base commits safely. Never force. */
+  async syncCheck() {
+    if (!this.syncEnabled) return null;
+    let result;
+    try {
+      result = await syncWithRemote({
+        repositoryPath: this.state.repositoryPath,
+        baseBranch: this.options.baseBranch || this.state.baseBranch || null,
+        prBranch: this.state.createPr ? (this.state.prContext?.branch || `nightshift/${safeRunId(this.state.runId)}`) : null,
+        marigoldFiles: this.state.marigoldDirty ? ['README.md', 'nightshift-report.md'] : ['nightshift-report.md'],
+        state: this.state.sync
+      });
+    } catch (err) {
+      result = { status: 'unavailable', reason: err.message };
+    }
+    if (result.baseBranch) this.state.baseBranch = result.baseBranch;
+    if (result.status === 'updated') {
+      this.state.marigoldDirty = false;
+      await this.emit('remote_update', { agent: 'scout', status: 'updated',
+        summary: `Remote update ${result.range} on origin/${result.baseBranch}: ${(result.files || []).join(', ') || 'no file list'}. Local base updated safely; rescanning and solving now.` });
+    } else if (result.status === 'blocked' && !result.alreadyLogged) {
+      await this.emit('sync_blocked', { agent: 'scout', status: 'blocked',
+        summary: `Auto-sync blocked for ${result.range || 'remote update'}: ${result.reason} Keeping watch and solving local work.` });
+    } else if (result.status === 'unavailable' && !this.syncUnavailableLogged) {
+      this.syncUnavailableLogged = true;
+      await this.emit('sync_unavailable', { agent: 'scout', status: 'unavailable', summary: `Auto-sync unavailable: ${result.reason}` });
+    }
+    return result;
+  }
+
+  /** Commit + push PR branch and create/update the PR by itself. */
+  async publishPr(force = false) {
+    if (!this.state.createPr || !this.state.prContext?.ok) return this.state.pullRequest || null;
+    const c = continuousCounts(this.state);
+    const key = `${c.solved}/${c.proposed}/${c.blocked}/${c.planned}/${(this.state.aiThoughts || []).length}`;
+    if (!force && key === this.state.lastPublishedKey && this.state.pullRequest) return this.state.pullRequest;
+    if (c.solved + c.proposed + c.blocked + c.planned === 0) return this.state.pullRequest || null;
+    const status = c.blocked > 0 ? 'blocked' : c.proposed > 0 ? 'pr_ready' : c.planned > 0 ? 'fix_pending' : 'passed';
+    const report = markdown(this.state, status, spoken(this.state, status));
+    let reportFile = null;
+    if (c.proposed > 0 || c.blocked > 0) {
+      reportFile = 'nightshift-report.md';
+      await fs.writeFile(safeJoinInside(this.state.prContext.root, reportFile), report, 'utf8');
+    }
+    const relReadme = path.relative(this.state.prContext.root, safeJoinInside(this.state.repositoryPath, 'README.md'));
+    const tasks = [...(this.state.proposed || []), ...this.state.blocked];
+    const pullRequest = await finalizePullRequest(this.state.prContext, {
+      runId: this.state.runId, ghCommand: this.options.ghCommand,
+      title: `Night Shift: README maintenance (${status})`,
+      body: buildPrBody({ runId: this.state.runId, status, summary: { plannedChanges: c.planned, appliedChanges: c.solved }, markdown: report, tasks }),
+      files: [...new Set([relReadme, reportFile].filter(Boolean))]
+    });
+    this.state.pullRequest = pullRequest;
+    this.state.lastPublishedKey = key;
+    this.state.marigoldDirty = false;
+    await this.emit('pull_request', { agent: 'reporter', status: pullRequest.status,
+      summary: pullRequest.status === 'pr_updated' ? `Pull request updated: ${pullRequest.prUrl || pullRequest.branch}`
+        : pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}`
+        : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}` });
+    return pullRequest;
+  }
+
+  /** Dashboard control file: pause/resume/stop/sync_now/scan_now/create_pr. */
+  async pollControl() {
+    if (!this.controlFile) return null;
+    let control;
+    try { control = JSON.parse(await fs.readFile(this.controlFile, 'utf8')); } catch { return null; }
+    if (!control?.id || control.id === this.state.lastControlId) return null;
+    this.state.lastControlId = control.id;
+    const action = control.action;
+    if (action === 'pause' && !this.state.paused) {
+      this.state.paused = true;
+      await this.emit('paused', { status: 'paused', summary: 'Paused from dashboard. Heartbeat continues; solving and sync held.' });
+      return 'pause';
+    }
+    if (action === 'resume' && this.state.paused) {
+      this.state.paused = false;
+      await this.emit('resumed', { status: 'running', summary: 'Resumed from dashboard. Solving and sync continue.' });
+      return 'resume';
+    }
+    if (['stop', 'sync_now', 'scan_now', 'create_pr'].includes(action)) {
+      await this.emit('control_received', { status: action, summary: `Dashboard control received: ${action}.` });
+      return action;
+    }
+    return null;
+  }
+
+  /** Hold while paused (heartbeat keeps reporting). Returns 'stop' if stopped. */
+  async waitWhilePaused() {
+    while (this.state.paused) {
+      const action = await this.pollControl();
+      if (action === 'stop') return 'stop';
+      if (!this.state.paused) break;
+      await sleep(this.controlPollMs);
+    }
+    return null;
+  }
+
   async solvePhase() {
+    await this.ensurePrBranch();
     while (true) {
       await this.emit('agent_started', { agent: 'scout', status: 'started', summary: 'Scout scanning README commands.' });
       const scout = await scoutRepository(this.state.repositoryPath);
       await this.emit('agent_completed', { agent: 'scout', status: 'completed', summary: scout.missing.length ? `Found ${scout.missing.length} missing command(s): ${scout.missing.join(', ')}.` : 'No missing README commands found.', decision: 'accepted', fromAgent: 'scout', toAgent: 'triager' });
       const triage = triageScoutResult(scout);
       if (triage.status === 'failed') throw new Error(triage.error);
-      await this.emit('agent_completed', { agent: 'triager', status: 'completed', summary: `${triage.summary.safeAutoFix} safe auto-fix, ${triage.summary.proposeInPr || 0} propose in PR, ${triage.summary.extremeHumanApproval || 0} extreme approval.` });
 
       const processed = new Set(this.state.processedKeys);
       // Resume: a queued task from checkpoint goes first, then fresh scan tasks.
       const fresh = triage.tasks.filter((t) => !processed.has(this.processedKey(t)));
+      if (fresh.length) {
+        // AI handoff chain for new work only (never on heartbeat/rescan).
+        await this.think('scout', `Interpret these missing README commands and hand your reasoning to Triager: ${fresh.map((t) => t.command).join(', ')}`,
+          { missing: scout.missing, scriptKeys: scout.scriptKeys });
+        const triagerThought = await this.think('triager', 'Classify each missing command and give per-task decisions in tasks[]. Build on Scout thought.',
+          { missing: scout.missing, scriptKeys: scout.scriptKeys, deterministicTasks: fresh.map((t) => ({ command: t.command, decision: t.decision, reason: t.reason })) });
+        this.decisionOverrides = { ...(this.decisionOverrides || {}), ...applyTriagerThought(fresh, triagerThought) };
+        triage.summary = recountTriage(triage.tasks);
+      }
+      await this.emit('agent_completed', { agent: 'triager', status: 'completed', summary: `${triage.summary.safeAutoFix} safe auto-fix, ${triage.summary.proposeInPr || 0} propose in PR, ${triage.summary.extremeHumanApproval || 0} extreme approval.` });
       const queuedKeys = new Set(this.state.queue.map((t) => this.processedKey(t)));
       this.state.queue = [...this.state.queue, ...fresh.filter((t) => !queuedKeys.has(this.processedKey(t)))];
       await this.emit('queue_created', { agent: 'triager', status: this.state.queue.length ? 'queued' : 'empty', summary: this.state.queue.length ? `Queue: ${this.state.queue.map((t) => t.command).join(' -> ')}` : 'Queue empty. No safe or blocked task remains.' });
@@ -152,12 +321,18 @@ class ContinuousRun {
       if (this.state.queue.length === 0) return;
 
       while (this.state.queue.length > 0) {
+        const controlAction = await this.pollControl();
+        if (controlAction === 'stop' || await this.waitWhilePaused() === 'stop') return 'stopped';
         const task = this.state.queue[0];
         this.state.currentTask = task.command;
         const started = Date.now();
         await this.emit('task_started', { agent: task.decision === 'safe_auto_fix' ? 'fixer' : 'triager', status: 'started', command: task.command, task, summary: `Task ${task.command}: ${task.decision}.`, decision: task.decision === 'extreme_human_approval' ? 'rerouted' : 'accepted', fromAgent: 'triager', toAgent: task.decision === 'safe_auto_fix' ? 'fixer' : task.decision === 'propose_in_pr' ? 'reporter' : 'human' });
 
+        await this.think('fixer', `Propose the exact plan for task 'npm run ${task.command}' (${task.decision}), building on Scout and Triager thoughts. Only a README typo fix to an existing script may be applied.`,
+          { task: { command: task.command, decision: task.decision, reason: task.reason, proposedAction: task.proposedAction }, mode: this.state.mode });
         if (task.decision === 'propose_in_pr') {
+          await this.think('verifier', `Review the PR-proposal decision for 'npm run ${task.command}'. No script may be invented.`,
+            { task: { command: task.command, decision: task.decision } });
           this.state.queue.shift();
           (this.state.proposed ||= []).push({ command: task.command, decision: task.decision, reason: task.reason, suggestion: task.suggestion, finishedAt: now() });
           this.state.processedKeys.push(this.processedKey(task));
@@ -165,6 +340,8 @@ class ContinuousRun {
           this.tasksThisSession++;
           await this.emit('task_proposed', { agent: 'reporter', status: 'pr_ready', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} proposed in PR for maintainer review. No approval gate. Continuing.`, decision: 'accepted', fromAgent: 'triager', toAgent: 'reporter' });
         } else if (task.decision !== 'safe_auto_fix') {
+          await this.think('verifier', `Review the extreme-approval block for risky 'npm run ${task.command}'. It must never be auto-fixed or run.`,
+            { task: { command: task.command, decision: task.decision } });
           this.state.queue.shift();
           this.state.blocked.push({ command: task.command, decision: task.decision, reason: task.reason, finishedAt: now() });
           this.state.processedKeys.push(this.processedKey(task));
@@ -173,7 +350,10 @@ class ContinuousRun {
           await this.emit('task_blocked', { agent: 'triager', status: 'blocked', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} extreme case: human approval required. Continuing with next task.`, decision: 'rerouted', fromAgent: 'triager', toAgent: 'human' });
         } else {
           const fix = await fixSingleTask(this.state.repositoryPath, task, scout.scriptKeys, this.state.applySafe);
-          const verifier = await verifyRepository(this.state.repositoryPath, false);
+          if (fix.status === 'applied') this.state.marigoldDirty = true;
+          const verifier = await verifyRepository(this.state.repositoryPath, false, { decisionOverrides: this.decisionOverrides || {} });
+          await this.think('verifier', `Review the deterministic verification after fixing 'npm run ${task.command}'. You cannot change the verified status.`,
+            { task: { command: task.command, decision: task.decision }, fixStatus: fix.status, verifierStatus: verifier.status, missingCommands: verifier.missingCommands });
           this.state.queue.shift();
           this.state.processedKeys.push(this.processedKey(task));
           this.state.currentTask = null;
@@ -222,7 +402,7 @@ class ContinuousRun {
         const watchers = [];
         const finish = (value) => {
           if (done) return; done = true;
-          clearInterval(heartbeat); clearTimeout(timer);
+          clearInterval(heartbeat); clearInterval(syncTimer); clearInterval(controlTimer); clearTimeout(timer);
           for (const w of watchers) { try { w.close(); } catch { /* closed */ } }
           resolve(value);
         };
@@ -231,9 +411,28 @@ class ContinuousRun {
           void (async () => {
             const scout = await scoutRepository(this.state.repositoryPath);
             const missing = scout.missingCommands || [];
-            await this.emit('heartbeat', { agent: 'scout', status: 'watching', summary: `Scout rescanned README and package.json: ${missing.length} missing command(s)${missing.length ? ' (' + missing.join(', ') + ')' : ', repo clean'}. Watching for changes, solving immediately when found.` });
+            await this.emit('heartbeat', { agent: 'scout', status: 'watching', summary: this.state.paused ? 'Paused. Heartbeat alive; solving and sync held until Resume.' : `Scout rescanned README and package.json: ${missing.length} missing command(s)${missing.length ? ' (' + missing.join(', ') + ')' : ', repo clean'}. Watching for changes, solving immediately when found.` });
+            const processedCmds = new Set(this.state.processedKeys.map((k) => k.split(':')[0]));
+            if (!this.state.paused && missing.some((c) => !processedCmds.has(c))) finish('heartbeat found new task');
           })().catch(() => {});
         }, this.heartbeatMs);
+        // Auto-sync: fetch origin every sync interval (default 1 minute).
+        // Heartbeat itself never calls AI; sync only wakes solving when
+        // origin/<base> actually moved and was safely applied.
+        let syncing = false;
+        const syncTimer = setInterval(() => {
+          if (syncing || done || this.state.paused) return;
+          syncing = true;
+          void this.syncCheck().then((result) => {
+            if (result?.status === 'updated') finish(`remote origin/${result.baseBranch} ${result.range}`);
+          }).catch(() => {}).finally(() => { syncing = false; });
+        }, Math.max(100, this.syncMs));
+        const controlTimer = setInterval(() => {
+          if (done) return;
+          void this.pollControl().then((action) => {
+            if (action && ['stop', 'sync_now', 'scan_now', 'create_pr'].includes(action)) finish(`control:${action}`);
+          }).catch(() => {});
+        }, this.controlPollMs);
         for (const name of ['README.md', 'package.json']) {
           try {
             const watchedFile = safeJoinInside(this.state.repositoryPath, name);
@@ -263,11 +462,22 @@ class ContinuousRun {
         void wrapped;
       });
       if (!changed) break;
+      if (changed === 'control:stop') return 'stopped';
+      if (changed === 'control:create_pr') {
+        await this.ensurePrBranch();
+        await this.publishPr(true);
+        baseline = await this.fileHashes();
+        continue;
+      }
+      if (await this.waitWhilePaused() === 'stop') return 'stopped';
       this.state.watchState = 'solving';
       await this.emit('file_changed', { agent: 'scout', status: 'changed', summary: `${changed} changed. Solving immediately, no interval wait.` });
+      await this.syncCheck();
       const result = await this.solvePhase();
+      await this.publishPr();
       baseline = await this.fileHashes();
       if (result === 'interrupted') return 'interrupted';
+      if (result === 'stopped') return 'stopped';
       this.state.watchState = 'watching';
       if (Date.now() < endTime) {
         await this.emit('watch_started', { agent: 'scout', status: 'watching', summary: 'Solved. Back to watching for the next change.' });
@@ -279,41 +489,40 @@ class ContinuousRun {
   async run() {
     try {
       await this.emit('run_started', { status: 'running', summary: `Continuous mode started on ${this.state.repositoryPath} (${this.state.mode}). Tasks solve one by one, no 15-minute wait.` });
+      await this.ensureAi();
+      // Ignore control actions written before this run started.
+      try {
+        const existing = JSON.parse(await fs.readFile(this.controlFile, 'utf8'));
+        if (existing?.id) this.state.lastControlId = existing.id;
+      } catch { /* no control file yet */ }
       if (this.state.createPr && !this.state.prContext?.ok) {
         this.state.prContext = await preparePrBranch(this.state.repositoryPath, this.state.runId);
         await this.emit('pr_branch', { agent: 'fixer', status: this.state.prContext.ok ? 'prepared' : 'failed', summary: this.state.prContext.ok ? `PR branch ${this.state.prContext.branch} prepared. Agents never push to main.` : `PR branch failed: ${this.state.prContext.error}` });
         if (!this.state.prContext.ok) throw new Error(this.state.prContext.error);
       }
+      await this.syncCheck();
       let result = await this.solvePhase();
+      await this.publishPr();
       if (result !== 'interrupted') result = await this.watchPhase();
       const c = continuousCounts(this.state);
-      const status = result === 'interrupted' ? 'interrupted'
+      const status = result === 'stopped' ? 'stopped'
+        : result === 'interrupted' ? 'interrupted'
         : c.blocked > 0 ? 'blocked'
         : c.proposed > 0 ? 'pr_ready'
         : c.planned > 0 ? 'fix_pending' : 'passed';
       this.state.status = status;
       this.state.finishedAt = now();
       this.state.currentTask = null;
-      const spokenSummary = spoken(this.state, status);
+      const reporterThought = ['interrupted', 'stopped'].includes(status) ? null : await this.think('reporter',
+        'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful about solved/proposed/blocked.',
+        { status, counts: c, completed: this.state.completed, proposed: this.state.proposed || [], blocked: this.state.blocked });
+      const spokenSummary = validSpokenSummary(reporterThought?.summary) || spoken(this.state, status);
       let report = markdown(this.state, status, spokenSummary);
       let pullRequest = this.state.pullRequest || null;
-      if (this.state.createPr && status !== 'interrupted' && this.state.prContext?.ok && !pullRequest) {
-        let reportFile = null;
-        if (c.proposed > 0 || c.blocked > 0) {
-          reportFile = 'nightshift-report.md';
-          await fs.writeFile(safeJoinInside(this.state.prContext.root, reportFile), report, 'utf8');
-        }
-        const relReadme = path.relative(this.state.prContext.root, safeJoinInside(this.state.repositoryPath, 'README.md'));
-        const tasks = [...(this.state.proposed || []), ...this.state.blocked];
-        pullRequest = await finalizePullRequest(this.state.prContext, {
-          runId: this.state.runId, ghCommand: this.options.ghCommand,
-          title: `Night Shift: README maintenance (${status})`,
-          body: buildPrBody({ runId: this.state.runId, status, summary: { plannedChanges: c.planned, appliedChanges: c.solved }, markdown: report, tasks }),
-          files: [...new Set([relReadme, reportFile].filter(Boolean))]
-        });
-        this.state.pullRequest = pullRequest;
-        report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
-        await this.emit('pull_request', { agent: 'reporter', status: pullRequest.status, summary: pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}` : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}` });
+      if (this.state.createPr && !['interrupted', 'stopped'].includes(status) && this.state.prContext?.ok) {
+        await this.ensurePrBranch();
+        pullRequest = await this.publishPr(true) || pullRequest;
+        if (pullRequest) report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
       }
       await fs.mkdir(this.runDir, { recursive: true });
       await fs.writeFile(safeJoinInside(this.runDir, 'report.md'), report, 'utf8');
@@ -323,7 +532,7 @@ class ContinuousRun {
         startedAt: this.state.startedAt, finishedAt: this.state.finishedAt,
         endTime: this.state.endTime, counts: c,
         completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked, pullRequest,
-        queue: this.state.queue, spokenSummary, markdown: report,
+        queue: this.state.queue, spokenSummary, markdown: report, aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(), baseBranch: this.state.baseBranch || null, lastRemoteHead: this.state.sync?.lastRemoteHead || null,
         logPath: safeJoinInside(this.runDir, 'events.jsonl'),
         checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'),
         summary: {
@@ -345,7 +554,7 @@ class ContinuousRun {
       await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
       await fs.mkdir(this.logsDir, { recursive: true });
       await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
-      await this.emit(status === 'interrupted' ? 'run_interrupted' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, proposed ${c.proposed}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
+      await this.emit(status === 'interrupted' ? 'run_interrupted' : status === 'stopped' ? 'run_stopped' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, proposed ${c.proposed}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
       await this.checkpoint();
       return finalResult;
     } catch (err) {
@@ -373,7 +582,7 @@ export async function runContinuous(options = {}) {
     status: 'running', startedAt,
     endTime: new Date(Date.now() + durationMs).toISOString(),
     finishedAt: null, queue: [], completed: [], planned: [], proposed: [], blocked: [], prContext: null, pullRequest: null,
-    processedKeys: [], currentTask: null, watchState: 'solving',
+    processedKeys: [], currentTask: null, watchState: 'solving', aiThoughts: [], aiStatus: null, sync: {}, baseBranch: options.baseBranch || null, marigoldDirty: false, lastPublishedKey: null,
     lastEvent: null, updatedAt: startedAt, counts: null
   };
   return new ContinuousRun(options, state).run();

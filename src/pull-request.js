@@ -132,7 +132,10 @@ export async function finalizePullRequest(context, options = {}) {
       : changed.map((line) => line.slice(3).trim()).filter((f) => !f.startsWith('runs/') && !f.startsWith('logs/') && safeJoinInside(safeRoot, f));
     if (files.length) {
       await run('git', ['add', '--', ...files], root);
-      const commitRes = await run('git', ['commit', '-m', title], root);
+      const staged = await run('git', ['diff', '--cached', '--quiet'], root);
+      const commitRes = staged.ok
+        ? { ok: true, stdout: 'nothing to commit', stderr: '' }
+        : await run('git', ['commit', '-m', title], root);
       if (!commitRes.ok && !/nothing to commit/i.test(commitRes.stdout + commitRes.stderr)) {
         await restore();
         return { status: 'commit_failed', branch, bodyPath, title, error: commitRes.stderr || commitRes.stdout };
@@ -159,8 +162,24 @@ export async function finalizePullRequest(context, options = {}) {
       command: `git push -u origin ${branch} && ${ghCommand} pr create --head ${branch} --title "${title}" --body-file ${bodyPath}`
     };
   }
+  // Auto-sync publishes repeatedly: if a PR already exists for this branch,
+  // the push above already updated it. Never create a duplicate.
+  const existing = await run(ghCommand, ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'url', '--limit', '1'], root);
+  if (existing.ok) {
+    try {
+      const list = JSON.parse(existing.stdout || '[]');
+      if (Array.isArray(list) && list[0]?.url) {
+        await restore();
+        return { status: 'pr_updated', branch, commit, bodyPath, title, prUrl: list[0].url, message: 'Existing pull request updated with the new commits.' };
+      }
+    } catch { /* fall through to create */ }
+  }
   const pr = await run(ghCommand, ['pr', 'create', '--head', branch, '--title', title, '--body-file', bodyPath], root);
   await restore();
+  if (!pr.ok && /already exists/i.test(pr.stderr + pr.stdout)) {
+    const url = ((pr.stderr + pr.stdout).match(/https?:\/\/\S+/) || [null])[0];
+    return { status: 'pr_updated', branch, commit, bodyPath, title, prUrl: url, message: 'Existing pull request updated with the new commits.' };
+  }
   if (!pr.ok) {
     return {
       status: 'branch_pushed_pr_pending', branch, commit, bodyPath, title,

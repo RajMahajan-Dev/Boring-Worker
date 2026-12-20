@@ -9,6 +9,7 @@ export function parseCliArgs(args) {
   let runTests = false;
   let json = false;
   let out = null;
+  let ai = undefined;
   
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -18,6 +19,10 @@ export function parseCliArgs(args) {
       createPr = true;
     } else if (arg === '--run-tests') {
       runTests = true;
+    } else if (arg === '--no-ai') {
+      ai = 'off';
+    } else if (arg === '--ai') {
+      ai = args[i + 1] || 'ollama'; i++;
     } else if (arg === '--json') {
       json = true;
     } else if (arg === '--out') {
@@ -56,7 +61,7 @@ export function parseCliArgs(args) {
     }
   }
   
-  return { repositoryPath, applySafe, createPr, runTests, json, out, error: null };
+  return { repositoryPath, applySafe, createPr, runTests, json, out, ai, error: null };
 }
 
 async function main() {
@@ -74,7 +79,8 @@ async function main() {
       applySafe: parsed.applySafe,
       createPr: parsed.createPr,
       runTests: parsed.runTests,
-      out: parsed.out
+      out: parsed.out,
+      ai: parsed.ai
     });
     
     if (parsed.json) {

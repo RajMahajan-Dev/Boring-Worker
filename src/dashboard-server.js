@@ -2,7 +2,9 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
-import { statSync } from 'node:fs';
+import { statSync, openSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { runPipeline } from './pipeline.js';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
@@ -226,6 +228,86 @@ app.post('/api/decision', async (req, res) => {
   }
 });
 
+export const CONTROL_ACTIONS = ['start', 'pause', 'resume', 'stop', 'sync_now', 'scan_now', 'create_pr'];
+const CONTROL_FILE = () => safeJoinInside(LOGS_DIR, 'control.json');
+const PID_FILE = () => safeJoinInside(LOGS_DIR, 'continuous.pid.json');
+
+async function readJsonSafe(file) {
+  try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch { return null; }
+}
+function pidAlive(pid) {
+  if (!pid || !Number.isInteger(pid)) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+export async function controlStatus() {
+  const [state, pidInfo, control] = await Promise.all([
+    readJsonSafe(safeJoinInside(LOGS_DIR, 'continuous-state.json')),
+    readJsonSafe(PID_FILE()),
+    readJsonSafe(CONTROL_FILE())
+  ]);
+  const alive = pidAlive(pidInfo?.pid);
+  const stateRunning = state?.status === 'running';
+  return {
+    running: alive || stateRunning,
+    pid: alive ? pidInfo.pid : null,
+    spawnedByDashboard: alive,
+    runId: state?.runId || null,
+    status: state?.status || 'idle',
+    watchState: state?.watchState || null,
+    paused: Boolean(state?.paused),
+    currentTask: state?.currentTask || null,
+    queue: (state?.queue || []).map((t) => t.command || t),
+    counts: state?.counts || null,
+    pullRequest: state?.pullRequest || null,
+    lastControl: control ? { action: control.action, requestedAt: control.requestedAt } : null
+  };
+}
+
+app.get('/api/control/status', async (req, res) => {
+  res.json(await controlStatus());
+});
+
+/**
+ * Real run controls. start spawns Continuous Mode (detached, logged);
+ * other actions write logs/control.json, which the continuous loop polls
+ * every 500ms. Allowlisted actions only; no shell, no arbitrary paths.
+ */
+app.post('/api/control', async (req, res) => {
+  const action = req.body?.action;
+  if (!CONTROL_ACTIONS.includes(action)) {
+    return res.status(400).json({ error: `Invalid action. Allowed: ${CONTROL_ACTIONS.join(', ')}` });
+  }
+  const status = await controlStatus();
+  if (action === 'start') {
+    if (status.running) return res.status(409).json({ error: 'Continuous Mode is already running.', status });
+    const hours = Number(req.body?.hours ?? 6);
+    if (!Number.isFinite(hours) || hours <= 0 || hours > 24) {
+      return res.status(400).json({ error: 'hours must be between 0 and 24.' });
+    }
+    const repositoryPath = validateRepositoryPath(req.body?.repositoryPath || '.');
+    if (!repositoryPath) return res.status(400).json({ error: 'Invalid repositoryPath.' });
+    const createPr = req.body?.createPr !== false;
+    await fs.mkdir(LOGS_DIR, { recursive: true });
+    const logFd = openSync(safeJoinInside(LOGS_DIR, 'continuous-dashboard.log'), 'a');
+    const args = ['src/omega-cli.js', 'continuous', repositoryPath, '--hours', String(hours), '--ai', 'ollama', ...(createPr ? ['--create-pr'] : ['--apply-safe'])];
+    const child = spawn(process.execPath, args, { cwd: PROJECT_ROOT, detached: true, stdio: ['ignore', logFd, logFd] });
+    child.unref();
+    await fs.writeFile(PID_FILE(), JSON.stringify({ pid: child.pid, startedAt: new Date().toISOString(), hours, createPr, repositoryPath }, null, 2));
+    return res.json({ ok: true, action, pid: child.pid, hours, createPr, message: `Continuous Mode started for ${hours}h${createPr ? ' in PR mode' : ''}.` });
+  }
+  if (!status.running) {
+    return res.status(409).json({ error: `Cannot ${action}: Continuous Mode is not running. Start it first.`, status });
+  }
+  if (action === 'pause' && status.paused) return res.status(409).json({ error: 'Already paused.', status });
+  if (action === 'resume' && !status.paused) return res.status(409).json({ error: 'Not paused.', status });
+  await fs.mkdir(LOGS_DIR, { recursive: true });
+  const control = { id: crypto.randomBytes(8).toString('hex'), action, requestedAt: new Date().toISOString() };
+  const tmp = safeJoinInside(LOGS_DIR, 'control.json.tmp');
+  await fs.writeFile(tmp, JSON.stringify(control, null, 2));
+  await fs.rename(tmp, CONTROL_FILE());
+  return res.json({ ok: true, action, controlId: control.id, message: `${action} sent to Continuous Mode.` });
+});
+
 app.use(express.static(DASHBOARD_DIST, {
   index: false,
   setHeaders: (res, filePath) => {
@@ -243,6 +325,7 @@ app.use((req, res, next) => {
   }
 });
 
+export { app };
 const PORT = Number(process.env.PORT || 4173);
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   app.listen(PORT, '127.0.0.1', () => {

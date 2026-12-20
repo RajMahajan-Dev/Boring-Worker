@@ -27,7 +27,7 @@ function createChange(taskId, file, from, to, applied = false) {
   return { taskId, file, from, to, applied };
 }
 
-export async function fixRepository(repositoryPath, apply = false) {
+export async function fixRepository(repositoryPath, apply = false, options = {}) {
   const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
   if (!safeRepositoryPath) {
     const result = {
@@ -63,6 +63,10 @@ export async function fixRepository(repositoryPath, apply = false) {
   }
   
   const triageResult = triageScoutResult(scoutResult);
+  // AI Triager may only downgrade safe_auto_fix -> propose_in_pr (safer wins).
+  for (const task of triageResult.tasks || []) {
+    if (options.decisionOverrides?.[task.command] === 'propose_in_pr' && task.decision === 'safe_auto_fix') task.decision = 'propose_in_pr';
+  }
   
   if (triageResult.status === 'failed') {
     const result = {

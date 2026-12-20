@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { initialRunState, reduceRunState, filterLogs } from './runState.js';
+import { initialRunState, reduceRunState, filterLogs, deriveRepoStatus, deriveFlowState, deriveInsights } from './runState.js';
 
 test('initialState: no decision labels, orb idle, ThoughtLine ready', () => {
   const state = initialRunState();
@@ -120,4 +120,35 @@ test('dashboard: latest continuous state drives status, queue and counts', () =>
   assert.strictEqual(summary.currentTask, 'builds');
   assert.deepStrictEqual(summary.queue, ['devs']);
   assert.strictEqual(summary.counts.solved, 1);
+});
+
+
+test('repo status: clean, solving, PR, extreme from real state', () => {
+  assert.strictEqual(deriveRepoStatus([], { status: 'running', watchState: 'watching', queue: [], counts: {} }, null).label, 'Up to date & corrected');
+  const solving = deriveRepoStatus(
+    [{ event: 'remote_update', summary: 'Remote update abc..def on origin/main: README.md' }],
+    { status: 'running', currentTask: 'tests', queue: [{ command: 'tests' }], counts: {} }, null);
+  assert.ok(solving.label.includes('solving'));
+  assert.ok(solving.detail.includes('Remote update'));
+  assert.strictEqual(deriveRepoStatus([], { status: 'passed', pullRequest: { status: 'pr_created', prUrl: 'https://x/pr/1' }, counts: {} }, null).label, 'PR ready');
+  assert.strictEqual(deriveRepoStatus([], { status: 'blocked', counts: { blocked: 1 } }, null).label, 'Extreme approval needed');
+});
+
+test('flow + insights derive from real events only', () => {
+  const events = [
+    { event: 'run_started', timestamp: '2026-12-20T00:00:00Z', counts: { solved: 0 }, queue: [] },
+    { event: 'heartbeat', timestamp: '2026-12-20T00:01:00Z', agent: 'scout', counts: { solved: 0 }, queue: [] },
+    { event: 'remote_update', timestamp: '2026-12-20T00:02:00Z', agent: 'scout', counts: { solved: 0 }, queue: ['tests'] },
+    { event: 'ai_thought', timestamp: '2026-12-20T00:02:10Z', agent: 'triager', counts: { solved: 0 }, queue: ['tests'] },
+    { event: 'task_completed', timestamp: '2026-12-20T00:03:00Z', agent: 'fixer', counts: { solved: 1 }, queue: [] }
+  ];
+  const flow = deriveFlowState(events.slice(0, 4), { currentTask: 'tests' });
+  assert.strictEqual(flow.active, 'triager');
+  assert.strictEqual(flow.dispatching, true);
+  const ins = deriveInsights(events, { startedAt: '2026-12-20T00:00:00Z', counts: { solved: 1 }, aiThoughts: [{}] }, null, new Date('2026-12-20T01:00:00Z').getTime());
+  assert.strictEqual(ins.commitsPulled, 1);
+  assert.strictEqual(ins.tasksSolved, 1);
+  assert.strictEqual(ins.aiThoughts, 1);
+  assert.strictEqual(ins.uptimeMs, 3600000);
+  assert.ok(ins.points.length >= 3);
 });

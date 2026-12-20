@@ -75,7 +75,7 @@ async function runNpmTest(repoPath) {
   });
 }
 
-export async function verifyRepository(repositoryPath, runTests = false) {
+export async function verifyRepository(repositoryPath, runTests = false, options = {}) {
   const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
   if (!safeRepositoryPath) {
     const result = {
@@ -123,6 +123,13 @@ export async function verifyRepository(repositoryPath, runTests = false) {
   }
   
   const triageResult = triageScoutResult(scoutResult);
+  for (const task of triageResult.tasks || []) {
+    if (options.decisionOverrides?.[task.command] === 'propose_in_pr' && task.decision === 'safe_auto_fix') {
+      task.decision = 'propose_in_pr';
+      triageResult.summary.safeAutoFix--;
+      triageResult.summary.proposeInPr++;
+    }
+  }
   
   if (triageResult.status === 'failed') {
     const result = {

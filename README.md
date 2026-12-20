@@ -2,17 +2,18 @@
 
 **Marigold fixes your repo at night. Wake up to a PR.**
 
-Five Omega agents — **Scout**, **Triager**, **Fixer**, **Verifier**, **Reporter** — that do the boring overnight repository-maintenance work: they find README npm commands that do not exist in `package.json`, queue every task, and **solve safe tasks one by one continuously, propose unknown commands in a pull request, and ask a human only in extreme risky cases**. No 15-minute waiting between tasks.
+Five **AI agents** — **Scout**, **Triager**, **Fixer**, **Verifier**, **Reporter** — powered by a local **Ollama** brain (`qwen2.5:3b`, free, no API key) and run on **Omega**. The problem moves agent to agent: each agent receives the previous agents' AI thoughts and hands a better solution to the next (**Heartbeat → Marigold Router → Scout → Triager → Fixer → Verifier → Reporter → PR**). They find README npm commands that do not exist in `package.json`, queue every task, and **solve safe tasks one by one continuously, propose unknown commands in a pull request, and ask a human only in extreme risky cases**. No 15-minute waiting between tasks. Deterministic safety rails verify every AI decision (below), so the AI can reason freely but can never do something unsafe.
 
 Built with **Tirion** for the WeMakeDevs **Night Shift** hackathon. Agents run on **Omega** (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`).
 
 ## How it solves, not just checks
 
-1. **Scout** reads `README.md` + `package.json` and finds missing commands.
-2. **Triager** queues each task: `safe_auto_fix` (one clear typo, e.g. a `tests` typo when `test` exists), `propose_in_pr` (unknown command, e.g. `demo` — proposed in a PR, no approval gate), or `extreme_human_approval` (risky/destructive only, e.g. `deploy`).
-3. **Fixer** solves safe tasks **one by one, back-to-back**. In apply-safe mode it edits only the README typo to the existing script.
-4. **Verifier** rechecks the repo after every task.
-5. **Reporter** writes the report, JSONL logs, checkpoint, and spoken summary.
+1. **Heartbeat** checks the repo and `origin` every minute and pulses the **Marigold Router**, which dispatches work to the agents one task at a time.
+2. **Scout** reads `README.md` + `package.json`, finds missing commands, and its Ollama thought interprets the findings for Triager.
+3. **Triager** AI classifies each task with reasoning, building on Scout's thought: `safe_auto_fix` (one clear typo, e.g. a `tests` typo when `test` exists), `propose_in_pr` (unknown command, e.g. `demo` — proposed in a PR, no approval gate), or `extreme_human_approval` (risky/destructive only, e.g. `deploy`).
+4. **Fixer** AI proposes the exact fix plan from Scout+Triager thoughts, then solves safe tasks **one by one, back-to-back**. In apply-safe/PR mode it edits only the README typo to the existing script.
+5. **Verifier** rechecks the repo after every task (deterministic status is truth) and its AI thought reviews the outcome.
+6. **Reporter** AI writes the morning/spoken summary from all previous thoughts; the report, JSONL logs (including every `ai_thought`), and checkpoint are saved.
 6. After the queue finishes, agents **rescan immediately**. When nothing safe remains, they **watch** `README.md`/`package.json` for the rest of the run and solve any new change immediately. A heartbeat log line only proves the process is alive; it never delays solving.
 7. Progress is checkpointed after **every task** in `runs/<runId>/checkpoint.json`, so stopping mid-job and resuming continues from the next unfinished task — completed tasks are never repeated.
 
@@ -23,16 +24,18 @@ Real proof on this repo: Scout found a `build` command in the README while the r
 - Node.js 22.18+
 - `npm install`
 - `npm run dashboard:build`
-- Ollama is optional (`qwen2.5:3b`). If `ollama` is not on PATH on Windows, use `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`. When Ollama is not wired, Omega falls back to deterministic echo responses — repository work is deterministic code either way, with no paid API key. Do not claim Ollama powered a run unless verified.
+- **Ollama** for the AI brain: `ollama pull qwen2.5:3b`, then keep `ollama serve` running (the Ollama app does this automatically). If `ollama` is not on PATH on Windows, use `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`. Model/host/timeout are configurable: `MARIGOLD_OLLAMA_MODEL`, `OLLAMA_HOST` (default `http://127.0.0.1:11434`), `MARIGOLD_AI_TIMEOUT_MS` (default 20000).
+- AI is **on by default**: each run health-checks Ollama once (`GET /api/tags`). `--ai ollama` forces the intent, `--no-ai` or `MARIGOLD_AI=off` disables. If Ollama is unreachable or the model is not pulled, the run logs `ai_unavailable` and the deterministic safety pipeline completes the work — no AI thought is claimed. Heartbeat never calls AI (only new tasks and the final report), so a 6-hour run stays light.
+- GitHub CLI (`gh`) for automatic PR creation: `gh auth login`, verify with `gh auth status`. Without `gh`, the PR branch is pushed and the exact `gh pr create` command is printed.
 
 ## Run commands (all verified)
 
-- `npm test` — full test suite (90 passing)
+- `npm test` — full test suite (see count in test output; AI/sync/control tests use stubbed Ollama and temp git remotes, no network needed)
 - `npm run dashboard:build` — build the React dashboard
 - `npm run dashboard` — dashboard at http://127.0.0.1:4173
 - `node src/omega-cli.js continuous examples/sample-service --seconds 0` — continuous dry-run, `pr_ready` (`demo` proposed in a PR, no approval gate)
 - `node src/omega-cli.js continuous examples/typo-service --seconds 0` — continuous dry-run, `fix_pending` (plans `tests` -> `test`, edits nothing)
-- `node src/omega-cli.js continuous . --seconds 0` — continuous dry-run short test on the real repo root
+- `node src/omega-cli.js continuous . --seconds 0 --ai ollama` — continuous dry-run short test on the real repo root with Ollama AI thoughts
 - `npm run omega:run -- .` — one Omega pipeline pass on the real repo root (dry-run)
 - `npm run omega:run -- examples/sample-service` — one pass, `pr_ready`
 - `npm run omega:run -- examples/typo-service` — one pass, fix_pending
@@ -44,14 +47,26 @@ Real proof on this repo: Scout found a `build` command in the README while the r
 Verify the short root command above first, then start the unattended run on the real repo root:
 
 ```bat
-node src/omega-cli.js continuous . --hours 6 --create-pr
+node src/omega-cli.js continuous . --hours 6 --create-pr --ai ollama
 ```
 
-Recommended: PR mode. Agents solve every safe task immediately on a `nightshift/<runId>` branch, propose unknown commands in the pull request, stop only for extreme risky commands, then watch for changes for the full 6 hours and open the PR at the end for maintainer review. Logs go to `logs/` and `runs/<runId>/events.jsonl` with a final report and spoken summary. Keep the laptop plugged in and awake.
+Recommended: PR mode. Agents solve every safe task immediately on a `nightshift/<runId>` branch, propose unknown commands in the pull request, stop only for extreme risky commands, then watch for changes for the full 6 hours. The PR is created/updated by the agents themselves as work is solved (not only at the end) for maintainer review. Logs go to `logs/` and `runs/<runId>/events.jsonl` with a final report and spoken summary. Keep the laptop plugged in and awake, and keep Ollama running.
+
+## Auto-sync with the remote repo
+
+In Continuous Mode with `--create-pr` (or `--apply-safe`), Marigold **auto-syncs**: every sync interval (`--sync-minutes`, default 1; `--no-sync` disables; `--base-branch` overrides the detected base, default `main`) it runs `git fetch origin`. When `origin/main` has new commits it logs `remote_update` with the commit range and changed files, updates the local base **safely** (fast-forward only, or merge into the `nightshift/<runId>` PR branch), rescans immediately, solves new tasks one by one with the AI handoff chain, then pushes the PR branch and creates or updates the PR by itself (`gh pr create`, or `pr_updated` when a PR already exists — never a duplicate). Agents never push or merge `main`, never force, and never overwrite uncommitted user changes: a dirty tree, divergence, or merge conflict logs `sync_blocked` with the reason and Marigold keeps watching and solving local work. Dry-run mode never pulls.
 
 ## Dashboard
 
-`npm run dashboard` serves http://127.0.0.1:4173 — Marigold's very light yellow glass mission-control UI (React Bits JS + CSS): lighter **LiquidChrome** background, **RubberSegment** page nav (Overview, Agents, Logs, History, Report, PR) with smooth no-reload hash transitions, **AnimatedContent** reveals, **TiltedCard** agent cards (click to flip, short funky text, no scrollbars), **AgentRelay** communication map, **SignalOrb**, **ThoughtLine**, minimal approval card (extreme cases only; otherwise “No approval needed — PR review handles it”), compact tabbed Logs/History, clean Report & Audio with meta chips, and an animated dark/light theme toggler. Overview fits one desktop screen with no scroll; detail pages carry the full info. Production repository path input defaults to the repo root; there are no demo buttons. Audio uses the browser voice, free, no API key.
+`npm run dashboard` serves http://127.0.0.1:4173 — Marigold's mission-control UI (React Bits JS + CSS; neon purple dark, very light yellow light): a prominent **repo status card** (“Up to date & corrected”, “New commit detected — solving…”, “PR ready”, “Extreme approval needed” — driven by real events), an animated **Heartbeat → Marigold Router → Scout → Triager → Fixer → Verifier → Reporter → PR** flow whose pulses reflect real heartbeat/sync/AI/task/PR events (slow idle pulse, fast highlighted dispatch), an **Insights** graph (tasks solved, heartbeat checks, queue over time from real logs) with last-sync/commits-pulled/tasks-solved/AI-thoughts/PR-status/uptime stats, **LiquidChrome** background, **RubberSegment** page nav, **TiltedCard** agent cards, **AgentRelay** communication map, **SignalOrb**, **ThoughtLine**, minimal approval card (extreme only), and simple Report & Audio. Audio uses the browser voice, free, no API key.
+
+### Dashboard controls (all real, no demo buttons)
+
+- **Start Continuous** — hours selector (6 default) + PR-mode toggle; spawns Continuous Mode detached (log: `logs/continuous-dashboard.log`), refuses duplicates.
+- **Pause / Resume** — pause holds solving and sync while the heartbeat keeps reporting “paused”; resume continues.
+- **Stop** — graceful stop with checkpoint saved; completed tasks are never repeated on resume.
+- **Sync Now** — immediate `git fetch` + safe pull check. **Scan Now** — immediate rescan (or a one-off pipeline scan when Continuous Mode is not running). **Create PR Now** — commit/push the PR branch and create/update the PR immediately.
+- Buttons enable/disable truthfully from `GET /api/control/status` (pid, paused, current task). Controls write `logs/control.json`, which the continuous loop polls every 500ms; actions are allowlisted server-side.
 
 ## Other use cases
 
@@ -74,6 +89,7 @@ Future work (not claimed as built): broken-link checks and stale dependency note
 - Human approval is only for extreme risky commands (`deploy`, `publish`, `release`, `migrate`, `seed`, `reset`, `delete`, `clean`, `drop`, production, …), which are never auto-fixed or run.
 - In PR mode agents commit only on a `nightshift/<runId>` branch, push that branch, and open a PR with `gh` when available (otherwise they prepare the branch and print the exact command). Agents never push to main and never merge — the maintainer review is the gate.
 - Logs never contain secrets, tokens, `.env` contents, or full file contents.
+- **AI safety rails are code-enforced and cannot be overridden by the model**: risky commands are always `extreme_human_approval` even if AI says safe; unknown commands can never be upgraded to a safe fix; if AI disagrees with deterministic triage on safe vs unknown, the safer PR proposal wins; AI cannot invent scripts or commands to run; Verifier's deterministic status is truth and AI only reviews it.
 
 ## Pull-the-plug test (demo)
 

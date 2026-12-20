@@ -3,6 +3,18 @@ import { runContinuous, resumeContinuous } from './continuous.js';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 
+function aiOptions(args) {
+  const aiIdx = args.indexOf('--ai');
+  const syncIdx = args.indexOf('--sync-minutes');
+  const baseIdx = args.indexOf('--base-branch');
+  return {
+    ai: args.includes('--no-ai') ? 'off' : aiIdx !== -1 ? (args[aiIdx + 1] || 'ollama') : undefined,
+    sync: args.includes('--no-sync') ? false : undefined,
+    syncMinutes: syncIdx !== -1 ? Number(args[syncIdx + 1]) : undefined,
+    baseBranch: baseIdx !== -1 ? args[baseIdx + 1] : undefined
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const command = args[0];
@@ -20,7 +32,7 @@ async function main() {
     
     console.log(`[Omega CLI] Starting run on ${targetPath} (dryRun: ${dryRun})`);
     try {
-      const result = await runNightShift({ repositoryPath: targetPath, dryRun, runId, createPr });
+      const result = await runNightShift({ repositoryPath: targetPath, dryRun, runId, createPr, ...aiOptions(args) });
       console.log('[Omega CLI] Run completed successfully:', JSON.stringify(result, null, 2));
     } catch (err) {
       console.error('[Omega CLI] Run failed:', err.message);
@@ -39,7 +51,7 @@ async function main() {
       const createPr = args.includes('--create-pr') ? true : undefined;
       let result;
       try {
-        result = await resumeContinuous(runId, { repositoryPath, applySafe, createPr });
+        result = await resumeContinuous(runId, { repositoryPath, applySafe, createPr, ...aiOptions(args) });
       } catch (err) {
         if (!/No continuous checkpoint/.test(err.message)) throw err;
         result = await resumeNightShift(runId, { repositoryPath });
@@ -61,8 +73,8 @@ async function main() {
     }
     console.log(`[Continuous] Solving tasks one by one on ${targetPath} (${createPr ? 'create-pr' : applySafe ? 'apply-safe' : 'dry-run'}), then watching. No 15-minute wait.`);
     try {
-      const result = await runContinuous({ repositoryPath: targetPath, applySafe, createPr, runId, durationMs: seconds !== null ? seconds * 1000 : hours * 3600 * 1000 });
-      console.log('[Continuous] Final result:', JSON.stringify({ runId: result.runId, status: result.status, counts: result.counts, spokenSummary: result.spokenSummary, pullRequest: result.pullRequest || null, logPath: result.logPath, checkpointPath: result.checkpointPath }, null, 2));
+      const result = await runContinuous({ repositoryPath: targetPath, applySafe, createPr, runId, durationMs: seconds !== null ? seconds * 1000 : hours * 3600 * 1000, ...aiOptions(args) });
+      console.log('[Continuous] Final result:', JSON.stringify({ runId: result.runId, status: result.status, counts: result.counts, aiStatus: result.aiStatus, aiThoughts: (result.aiThoughts || []).map((t) => `${t.agent}: ${t.thought}`), spokenSummary: result.spokenSummary, pullRequest: result.pullRequest || null, logPath: result.logPath, checkpointPath: result.checkpointPath }, null, 2));
       if (result.status === 'failed') process.exit(1);
     } catch (err) {
       console.error('[Continuous] Failed:', err.message);
