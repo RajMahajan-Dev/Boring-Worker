@@ -12,14 +12,31 @@ import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
 function run(command, args, cwd) {
   return new Promise((resolve) => {
-    execFile(command, args, { cwd, timeout: 120000 }, (error, stdout, stderr) => {
-      resolve({
-        ok: !error,
-        code: error?.code ?? 0,
-        stdout: String(stdout || '').trim(),
-        stderr: String(stderr || error?.message || '').trim()
+    let settled = false;
+    const done = (result) => { if (!settled) { settled = true; resolve(result); } };
+    // A .js mock/tool runs through Node itself: works on Windows and Linux,
+    // unlike a .sh script (spawn EFTYPE on Windows) or a .cmd shim.
+    const isNodeScript = /\.(?:js|mjs|cjs)$/i.test(String(command));
+    const exe = isNodeScript ? process.execPath : command;
+    const exeArgs = isNodeScript ? [command, ...args] : args;
+    try {
+      const child = execFile(exe, exeArgs, { cwd, timeout: 120000 }, (error, stdout, stderr) => {
+        done({
+          ok: !error,
+          code: error?.code ?? 0,
+          stdout: String(stdout || '').trim(),
+          stderr: String(stderr || error?.message || '').trim()
+        });
       });
-    });
+      // Spawn failures (ENOENT: gh not installed, EFTYPE: wrong file type
+      // on Windows, EACCES) must resolve as a failure, never throw, so
+      // finalizePullRequest can fall back to branch/commit + exact command.
+      child.on('error', (error) => {
+        done({ ok: false, code: error?.code ?? 'spawn_error', stdout: '', stderr: String(error?.message || error) });
+      });
+    } catch (error) {
+      done({ ok: false, code: error?.code ?? 'spawn_error', stdout: '', stderr: String(error?.message || error) });
+    }
   });
 }
 

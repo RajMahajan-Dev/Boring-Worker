@@ -26,10 +26,11 @@ async function gitRepo(readme, scripts) {
   await git(['commit', '-m', 'init'], dir);
   await git(['remote', 'add', 'origin', remote], dir);
   await git(['push', '-u', 'origin', 'main'], dir);
-  // Mock gh: records args, prints a PR URL.
+  // Mock gh as a Node script: run() invokes .js via process.execPath, so
+  // this works on Windows too (a .sh mock fails there with spawn EFTYPE).
   const ghLog = path.join(base, 'gh.log');
-  const gh = path.join(base, 'fake-gh.sh');
-  await fs.writeFile(gh, `#!/bin/sh\necho "$@" >> "${ghLog}"\necho "https://github.com/example/repo/pull/1"\n`, { mode: 0o755 });
+  const gh = path.join(base, 'fake-gh.js');
+  await fs.writeFile(gh, `require('node:fs').appendFileSync(${JSON.stringify(ghLog)}, process.argv.slice(2).join(' ') + '\\n');\nconsole.log('https://github.com/example/repo/pull/1');\n`);
   return { base, dir, remote, gh, ghLog };
 }
 
@@ -68,6 +69,19 @@ test('PR mode: gh unavailable keeps branch/commit local with exact command', asy
   assert.strictEqual(result.pullRequest.status, 'branch_pushed_pr_pending');
   assert.ok(result.pullRequest.command.includes('pr create'));
   assert.ok(result.pullRequest.commit);
+  await fs.rm(t.base, { recursive: true, force: true });
+});
+
+test('PR mode: gh spawn failure (EFTYPE/ENOENT) falls back, never throws', async () => {
+  const t = await gitRepo('Use npm run tests.', { test: 'node --test' });
+  // A non-executable script file: spawn EFTYPE on Windows, EACCES on Linux.
+  const badGh = path.join(t.base, 'fake-gh.sh');
+  await fs.writeFile(badGh, '#!/bin/sh\necho should-not-run\n', { mode: 0o644 });
+  const result = await runPipeline(t.dir, { createPr: true, ghCommand: badGh, logDir: path.join(t.base, 'logs') });
+  assert.strictEqual(result.pullRequest.status, 'branch_pushed_pr_pending');
+  assert.ok(result.pullRequest.command.includes('pr create'));
+  assert.ok(result.pullRequest.commit);
+  assert.ok(result.pullRequest.error.includes('gh pr create failed'));
   await fs.rm(t.base, { recursive: true, force: true });
 });
 
