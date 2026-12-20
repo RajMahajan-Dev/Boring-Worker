@@ -23,7 +23,18 @@ const CONNECTORS = [
   { key: 'scout-triager' }, { key: 'triager-fixer' },
   { key: 'fixer-verifier' }, { key: 'verifier-reporter' }
 ]
-const STATUS_LABELS = { idle: 'Idle', running: 'Running', passed: 'Passed', blocked: 'Extreme approval', fix_pending: 'Fix pending', pr_ready: 'PR ready', failed: 'Failed', interrupted: 'Interrupted' }
+const STATUS_LABELS = { idle: 'Idle', running: 'Running', passed: 'Passed', blocked: 'Blocked', fix_pending: 'Fix pending', pr_ready: 'PR ready', failed: 'Failed', interrupted: 'Interrupted' }
+// Old runs (pre PR policy) labelled unknown commands "blocked / human must decide".
+// Under current policy those are PR-ready; only extreme risky commands block.
+function normalizeLegacyResult(result) {
+  if (!result || result.status !== 'blocked') return result
+  const extreme = result.summary?.extremeHumanApproval ?? result.counts?.blocked ?? 0
+  if (extreme > 0) return result
+  const missing = result.summary?.missingCommands || []
+  const what = missing.length ? ` Missing command${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.` : ''
+  return { ...result, status: 'pr_ready', legacyRun: true,
+    spokenSummary: `Marigold finished: PR ready.${what} No approval needed. The maintainer reviews the pull request before merging. Run again for a fresh result.` }
+}
 
 
 function MarigoldMark() {
@@ -50,7 +61,7 @@ const Panel = memo(function Panel({ title, children, full = false, action = null
   )
   return (
     <Suspense fallback={<section className={`panel${full ? ' panel-full' : ''}`}>{inner}</section>}>
-      <AnimatedContent className={`panel${full ? ' panel-full' : ''}`} distance={60} duration={0.8} ease="power3.out" blur={6} threshold={0.1} once>
+      <AnimatedContent className={`panel${full ? ' panel-full' : ''}`} distance={60} duration={0.8} ease="power3.out" blur={6} threshold={0.1} trigger="mount" once>
         {inner}
       </AnimatedContent>
     </Suspense>
@@ -96,7 +107,7 @@ export default function App() {
       setContinuousState(data.continuousState || null)
       setLastRefresh(new Date())
       if (!runningRef.current) {
-        if (data.latestResult) setPipelineResult((prev) => (prev?.runId === data.latestResult.runId && prev?.status === data.latestResult.status ? prev : data.latestResult))
+        if (data.latestResult) { const normalized = normalizeLegacyResult(data.latestResult); setPipelineResult((prev) => (prev?.runId === normalized.runId && prev?.status === normalized.status ? prev : normalized)) }
         const events = data.events || []
         const latestId = data.continuousState?.runId || data.latestResult?.runId || runs[0]?.runId
         const latestEvents = latestId ? events.filter((e) => e.runId === latestId) : events.slice(-30)
@@ -127,7 +138,7 @@ export default function App() {
       const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ''
       const handle = (type, data) => {
         if (type === 'pipeline') setLiveEvents((prev) => [...prev, data])
-        else if (type === 'result') { setPipelineResult(data); if (data.status === 'blocked' && data.summary?.extremeHumanApproval > 0) setDecisionPanel({ command: data.results?.triager?.tasks?.find((t) => t.decision === 'extreme_human_approval')?.command || data.summary?.missingCommands?.[0], runId: data.runId }) }
+        else if (type === 'result') { data = normalizeLegacyResult(data); setPipelineResult(data); if (data.status === 'blocked' && data.summary?.extremeHumanApproval > 0) setDecisionPanel({ command: data.results?.triager?.tasks?.find((t) => t.decision === 'extreme_human_approval')?.command || data.summary?.missingCommands?.[0], runId: data.runId }) }
         else if (type === 'error') setPipelineResult({ status: 'failed', error: data.error, summary: {}, markdown: '', spokenSummary: '' })
       }
       while (true) {
@@ -166,7 +177,9 @@ export default function App() {
   const agentStates = useMemo(() => deriveAgentStates(liveEvents, pipelineResult), [liveEvents, pipelineResult])
   const decisionLabels = useMemo(() => decisionLabelsFromEvents(liveEvents), [liveEvents])
   const latest = useMemo(() => latestRunSummary(liveEvents, runHistory, pipelineResult, continuousState), [liveEvents, runHistory, pipelineResult, continuousState])
-  const status = isRunning ? 'running' : latest.status
+  const rawStatus = isRunning ? 'running' : latest.status
+  const status = rawStatus === 'blocked' && !decisionPanel ? 'pr_ready' : rawStatus
+  const statusLabel = status === 'blocked' ? 'Extreme approval needed' : (STATUS_LABELS[status] || status)
   const activeAgent = AGENTS.find((a) => agentStates[a.id].status === 'running')?.id || (status === 'idle' ? 'scout' : 'reporter')
   const signalOrbState = audioPlaying ? 'speaking' : isRunning || continuousState?.status === 'running' ? 'thinking' : 'idle'
   const filteredEvents = useMemo(() => filterLogs(liveEvents, filter), [liveEvents, filter])
@@ -178,7 +191,7 @@ export default function App() {
     <div className="app">
       <div className="liquid-chrome-bg" aria-hidden="true">
         <Suspense fallback={null}>
-          <LiquidChrome color="#fff6cf" speed={0.12} amplitude={0.18} detail={2} thickness={1.1} interactive rippleStrength={0.6} rippleSize={0.8} exposure={theme === 'light' ? 1.05 : 1.25} lightMode={theme === 'light'} maxDevicePixelRatio={1} />
+          <LiquidChrome color={theme === 'light' ? '#fff6cf' : '#c084fc'} speed={0.12} amplitude={0.18} detail={2} thickness={1.1} interactive rippleStrength={0.6} rippleSize={0.8} exposure={theme === 'light' ? 1.05 : 1.25} lightMode={theme === 'light'} maxDevicePixelRatio={1} />
         </Suspense>
         <div className="liquid-chrome-overlay" />
       </div>
@@ -194,7 +207,7 @@ export default function App() {
             <input id="repo-path" className="repo-input" value={repositoryPath} onChange={(e) => setRepositoryPath(e.target.value)} disabled={isRunning} placeholder="." aria-label="Repository path inside project root" />
             <button className="btn btn-primary" onClick={runPipeline} disabled={isRunning}>{isRunning ? 'Running...' : 'Run Night Shift'}</button>
             <span className="dry-run-badge">PR review · dry-run</span>
-            <span className={`status-badge ${status}`}>{STATUS_LABELS[status] || status}</span>
+            <span className={`status-badge ${status}`}>{statusLabel}</span>
             <AnimatedThemeToggler theme={theme} onToggle={setTheme} />
             <SignalOrb state={signalOrbState} size={36} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
           </div>
@@ -204,48 +217,34 @@ export default function App() {
             items={[{ value: 'overview', label: 'Overview' }, { value: 'agents', label: 'Agents' }, { value: 'logs', label: 'Logs' }, { value: 'history', label: 'History' }, { value: 'report', label: 'Report' }, { value: 'decisions', label: 'PR' }]}
             value={['overview', 'agents', 'logs', 'history', 'report', 'decisions'].includes(route) ? route : 'overview'}
             onChange={(next) => { window.location.hash = `#/${next}` }}
-            size="sm" equalSlots draggable stretch={100} squash={3}
-            trackColor="rgba(255,248,205,.38)" thumbColor="#fffdf0" textColor="#5c501e" activeTextColor="#3d3410"
+            size="md" equalSlots draggable stretch={100} squash={3}
+            trackColor={theme === 'light' ? 'rgba(255,248,205,.55)' : 'rgba(76,29,149,.55)'} thumbColor={theme === 'light' ? '#fffdf0' : '#e9d5ff'} textColor={theme === 'light' ? '#5c501e' : '#e9d5ff'} activeTextColor={theme === 'light' ? '#3d3410' : '#2a1454'}
             aria-label="Dashboard pages" />
         </nav>
 
         <div key={route} className="page-transition">
         {route === 'overview' ? (<>
         <Suspense fallback={null}><AnimatedContent className="live-strip" distance={40} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once aria-label="Latest run summary">
-          <div><span>Latest run</span><strong>{latest.runId || 'No run yet'}</strong></div>
+          <div><span>Latest run</span><strong>{latest.runId ? String(latest.runId).slice(0, 12) : 'No run yet'}</strong></div>
           <div><span>Repository</span><strong>{latest.repositoryPath || '—'}</strong></div>
-          <div><span>Current task</span><strong>{latest.currentTask || '—'}</strong></div>
-          <div><span>Queue</span><strong>{latest.queue.length ? latest.queue.join(' → ') : 'empty'}</strong></div>
-          <div><span>Solved / Planned / PR / Extreme</span><strong>{latest.counts.solved} / {latest.counts.planned} / {latest.counts.proposed || 0} / {latest.counts.blocked}</strong></div>
-          <div><span>Watch</span><strong>{latest.watchState || '—'}</strong></div>
-          <div><span>Last event</span><strong>{latest.lastEvent ? `${latest.lastEvent.event} · ${new Date(latest.lastEvent.timestamp).toLocaleTimeString()}` : '—'}</strong></div>
-          <div><span>Auto-refresh</span><strong>{lastRefresh ? lastRefresh.toLocaleTimeString() : 'connecting'}</strong></div>
+          <div><span>Queue</span><strong>{latest.queue.length ? latest.queue.join(' → ') : 'Empty'}</strong></div>
+          <div><span>Solved · Planned · PR</span><strong>{latest.counts.solved} · {latest.counts.planned} · {latest.counts.proposed || 0}</strong></div>
+          <div><span>Watch</span><strong>{latest.watchState || 'Off'}</strong></div>
+          <div><span>Last event</span><strong>{latest.lastEvent ? `${String(latest.lastEvent.event).replace(/_/g, ' ')} · ${new Date(latest.lastEvent.timestamp).toLocaleTimeString()}` : '—'}</strong></div>
         </AnimatedContent></Suspense>
 
         <main className="main-content">
           <Panel theme={theme} title="Live Communication Map" full spotlight="#d8c2ff" detailsHref="#/agents">
             <div className="communication-map">
-              <div className="relay-compact"><AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: agentStates[a.id].label }))} value={activeAgent} label="Marigold" width={720} spacing={8} duration={720} showTasks colored onChange={setSelectedAgent} /></div>
-              <p className="relay-detail">{(() => { const a = AGENTS.find((x) => x.id === (selectedAgent || activeAgent)); return `${a.name}: ${a.about}` })()}</p>
-              <div className="path-row" aria-label="Agent handoffs">
-                {AGENTS.map((agent, idx) => (
-                  <React.Fragment key={agent.id}>
-                    <div className="path-node">
-                      <div className={`node-circle ${agentStates[agent.id].status === 'running' ? 'running' : ''}`} style={{ background: agent.color }}><span className="agent-initials">{agent.initials}</span></div>
-                      <span className="node-label">{agent.name}</span>
-                      <span className="node-task">{agentStates[agent.id].label}</span>
-                    </div>
-                    {idx < CONNECTORS.length && (
-                      <div className={`path-connector ${decisionLabels[CONNECTORS[idx].key] || 'default'}`}>
-                        {decisionLabels[CONNECTORS[idx].key] && <span className={`connector-label ${decisionLabels[CONNECTORS[idx].key]}`}>{decisionLabels[CONNECTORS[idx].key]}</span>}
-                      </div>
-                    )}
-                  </React.Fragment>
-                ))}
-                {(decisionLabels['triager-human'] || decisionLabels['verifier-human']) && (
-                  <div className="path-node"><div className="node-circle human-circle"><span className="agent-initials">!</span></div><span className="node-label">Extreme</span><span className="node-task">Approval only</span></div>
-                )}
-              </div>
+              <AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: `${agentStates[a.id].label} — ${a.about}` }))} value={activeAgent} label="Marigold" width={1040} spacing={14} duration={720} showTasks colored onChange={setSelectedAgent} />
+              <p className="relay-detail">{(() => { const a = AGENTS.find((x) => x.id === (selectedAgent || activeAgent)); return `${a.name}: ${a.about} Current: ${agentStates[a.id].action}` })()}</p>
+              {Object.entries(decisionLabels).filter(([, v]) => v).length > 0 && (
+                <div className="decision-chips" aria-label="Agent handoff decisions">
+                  {Object.entries(decisionLabels).filter(([, v]) => v).map(([key, value]) => (
+                    <span key={key} className={`decision-chip ${value}`}>{key.replace('-', ' → ')}: {value}</span>
+                  ))}
+                </div>
+              )}
             </div>
           </Panel>
 
@@ -274,15 +273,15 @@ export default function App() {
           </Panel>
 
           <Panel theme={theme} title="Agent Status — click a card" full detailsHref="#/agents">
-            <Suspense fallback={null}><AnimatedContent className="agent-cards" distance={60} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} once>
+            <Suspense fallback={null}><AnimatedContent className="agent-cards" distance={60} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once>
               {AGENTS.map((agent, idx) => {
                 const state = agentStates[agent.id]
                 return (
                   <TiltedCard key={agent.id} captionText={`${agent.name}: click to flip`}
-                    containerWidth="100%" containerHeight="92px" imageWidth="100%" imageHeight="92px"
+                    containerWidth="100%" containerHeight="158px" imageWidth="100%" imageHeight="158px"
                     rotateAmplitude={10} scaleOnHover={1.02} glare={0.55} shadow={0.65}
                     showTooltip flipOnClick gyroscope={false} trackWindow={false} floating={false}
-                    intro introDelay={idx * 70} radius={18} perspective={900} smoothness={0.65} parallax={0.7}
+                    intro={false} radius={18} perspective={900} smoothness={0.65} parallax={0.7}
                     altText={`${agent.name} agent status. Click to see what ${agent.name} does.`}
                     backContent={(
                       <div className="tilt-face tilt-back">
@@ -317,7 +316,7 @@ export default function App() {
           )}>
             {logTab === 'logs' ? (
               logItems.length ? (
-                <div className="compact-list">{logItems.slice(0, 3).map((item) => {
+                <div className="compact-list">{logItems.slice(0, 5).map((item) => {
                   const event = item.event
                   return (
                     <div key={item.id} className={`log-item ${event.decision || ''}`}>
@@ -336,7 +335,7 @@ export default function App() {
               ) : <p className="empty-state">No live events yet.</p>
             ) : (
               historyItems.length ? (
-                <div className="compact-list">{historyItems.slice(0, 3).map((item) => (
+                <div className="compact-list">{historyItems.slice(0, 5).map((item) => (
                   <div key={item.id} className="history-item">
                     <div className="history-info">
                       <span className="history-id">{item.run.runId}</span>
@@ -359,6 +358,7 @@ export default function App() {
                   <span>Applied <strong>{pipelineResult.summary?.appliedChanges ?? pipelineResult.counts?.solved ?? 0}</strong></span>
                   <span>PR <strong>{pipelineResult.pullRequest?.status || (pipelineResult.status === 'pr_ready' ? 'ready to propose' : '—')}</strong></span>
                 </div>
+                {pipelineResult.legacyRun && <p className="legacy-note">Legacy run from before PR policy — shown as PR ready. Run Night Shift again for a fresh result.</p>}
                 {pipelineResult.spokenSummary && <div className="spoken-summary">{pipelineResult.spokenSummary}</div>}
                 <div className="audio-controls">
                   <button className="btn btn-primary" onClick={playAudio} disabled={audioPlaying || !pipelineResult.spokenSummary}>{audioPlaying ? 'Playing...' : 'Play Audio'}</button>
