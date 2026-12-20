@@ -11,8 +11,10 @@ import { isRiskyCommand } from './triager.js';
  * - Only a safe README typo correction to one clear existing script is
  *   ever applied; package.json is never edited, no script is invented.
  * - Unknown commands are propose_in_pr; AI cannot upgrade them to safe.
- * - If AI disagrees with deterministic triage on safe vs unknown, the
- *   safer choice wins (safe_auto_fix is downgraded to propose_in_pr).
+ * - In --ai ollama mode the solution decision comes from the real Ollama
+ *   Triager response per task; code only executes an AI-chosen safe fix
+ *   after a safety-eligibility check (clear typo to existing script,
+ *   never risky). Missing AI decision = AI FAILED, task blocked.
  * - Verifier's deterministic status is truth; AI only reviews it.
  * - In required mode (--ai ollama) there is NO deterministic fallback:
  *   warmup + keep_alive, 120s/agent, retry with backoff logging ai_waiting
@@ -88,6 +90,39 @@ export function resolveAiConfig(options = {}, env = process.env) {
   };
 }
 
+
+const AGENTS = ['scout', 'triager', 'fixer', 'verifier', 'reporter'];
+export function noteAi(brain, agent, kind, error = null) {
+  if (!brain) return;
+  brain.aiStats ||= {};
+  const key = agent || 'router';
+  brain.aiStats[key] ||= { success: 0, fail: 0, waiting: 0 };
+  if (kind === 'success') { brain.aiStats[key].success++; brain.aiState = 'working'; brain.lastAiError = null; brain.lastAiSuccessAt = new Date().toISOString(); }
+  if (kind === 'waiting') { brain.aiStats[key].waiting++; if (brain.aiState !== 'failed') brain.aiState = 'waiting'; if (error) brain.lastAiError = error; }
+  if (kind === 'failed') { brain.aiStats[key].fail++; brain.aiState = 'failed'; if (error) brain.lastAiError = error; }
+}
+/** Truthful AI status: working | waiting | failed. Never dummy success. */
+export function aiStatusSnapshot(brain, aiThoughts = []) {
+  const perAgent = {};
+  for (const a of AGENTS) perAgent[a] = { success: 0, fail: 0, waiting: 0, ...(brain?.aiStats?.[a] || {}) };
+  for (const [a, s] of Object.entries(brain?.aiStats || {})) if (!perAgent[a]) perAgent[a] = { success: 0, fail: 0, waiting: 0, ...s };
+  // Stub/injected brains may not track stats: derive success from real thoughts only.
+  if (!brain?.aiStats) for (const th of aiThoughts || []) if (perAgent[th.agent]) perAgent[th.agent].success++;
+  const totals = Object.values(perAgent).reduce((acc, s) => ({ success: acc.success + s.success, fail: acc.fail + s.fail, waiting: acc.waiting + s.waiting }), { success: 0, fail: 0, waiting: 0 });
+  const enabled = brain?.enabled !== false;
+  let status = brain?.aiState || null;
+  if (!enabled) status = 'failed';
+  else if (!status) status = brain?.available === true || totals.success > 0 ? 'working' : brain?.available === false ? 'failed' : 'waiting';
+  const lastError = brain?.lastAiError || brain?.unavailableReason || null;
+  return { ai_status: status, status, enabled, required: Boolean(brain?.required), available: status === 'working',
+    model: brain?.model || null, host: brain?.host || null, lastError, reason: lastError,
+    lastSuccessAt: brain?.lastAiSuccessAt || null, perAgent, totals };
+}
+export function aiFailedError(agent, reason) {
+  const err = new Error(`AI FAILED - task blocked, not solved. Ollama did not give a usable response for ${agent}: ${reason}. No deterministic fallback in --ai ollama mode.`);
+  err.code = 'AI_FAILED'; return err;
+}
+
 export function createAiBrain(options = {}) {
   const config = resolveAiConfig(options, options.env || process.env);
   const fetchImpl = options.fetchImpl || options.aiFetch || globalThis.fetch;
@@ -98,9 +133,10 @@ export function createAiBrain(options = {}) {
     model: config.model,
     available: null, // null = not checked yet
     unavailableReason: null,
+    aiState: config.enabled ? 'waiting' : 'failed', aiStats: {}, lastAiError: null, lastAiSuccessAt: null,
 
     async ensure(onWaiting) {
-      if (!brain.enabled) { brain.available = false; brain.unavailableReason = 'AI disabled (--no-ai / MARIGOLD_AI=off).'; return false; }
+      if (!brain.enabled) { brain.available = false; brain.unavailableReason = 'AI disabled (--no-ai / MARIGOLD_AI=off).'; noteAi(brain, null, 'failed', brain.unavailableReason); return false; }
       if (brain.available === true) return true;
       const deadline = Date.now() + config.maxWaitMs;
       let attempt = 0;
@@ -120,12 +156,13 @@ export function createAiBrain(options = {}) {
             body: JSON.stringify({ model: brain.model, prompt: 'ready', stream: false, keep_alive: '30m', options: { num_predict: 1 } })
           }, config.timeoutMs);
           if (!warm.ok) throw new Error(`Ollama warmup HTTP ${warm.status}`);
-          brain.available = true; brain.unavailableReason = null;
+          brain.available = true; brain.unavailableReason = null; noteAi(brain, null, 'success');
           return true;
         } catch (err) {
           brain.available = false;
           brain.unavailableReason = `Ollama unreachable at ${brain.host} (${err.message}). Start it with: ollama serve`;
-          if (!brain.required || Date.now() >= deadline) return false;
+          if (!brain.required || Date.now() >= deadline) { noteAi(brain, null, 'failed', brain.unavailableReason); return false; }
+          noteAi(brain, null, 'waiting', brain.unavailableReason);
           const wait = Math.min(config.retryDelayMs * 2 ** Math.min(attempt - 1, 4), 30000, Math.max(0, deadline - Date.now()));
           if (onWaiting) await onWaiting({ type: 'ai_waiting', agent: null, model: brain.model, attempt, reason: brain.unavailableReason });
           await sleep(wait);
@@ -141,9 +178,11 @@ export function createAiBrain(options = {}) {
       while (true) {
        attempt++;
        const result = await brain.thinkOnce({ agent, task, context, previousThoughts });
-       if (result.ok || !brain.required) return result;
+       if (result.ok) { noteAi(brain, agent, 'success'); return result; }
+       if (!brain.required) { noteAi(brain, agent, 'failed', result.reason); return result; }
        brain.available = false; brain.unavailableReason = result.reason;
-       if (Date.now() >= deadline) return { ...result, waiting: true };
+       if (Date.now() >= deadline) { noteAi(brain, agent, 'failed', result.reason); return { ...result, waiting: true }; }
+       noteAi(brain, agent, 'waiting', result.reason);
        const wait = Math.min(config.retryDelayMs * 2 ** Math.min(attempt - 1, 4), 30000, Math.max(0, deadline - Date.now()));
        if (onWaiting) await onWaiting({ type: 'ai_waiting', agent, model: brain.model, attempt, reason: result.reason });
        await sleep(wait);
@@ -233,16 +272,15 @@ export async function collectThought(brain, aiThoughts, { agent, task, context }
   if (!result?.ok) {
     brain.available = false;
     brain.unavailableReason = result?.reason || 'AI thought failed.';
+    noteAi(brain, agent, 'failed', brain.unavailableReason);
     if (brain.required) {
-      if (onThought) await onThought({ type: 'ai_waiting', agent, model: brain.model, reason: brain.unavailableReason });
-      const err = new Error(`AI waiting: Ollama did not respond for ${agent} (${brain.unavailableReason}). Task blocked, no deterministic fallback in --ai ollama mode.`);
-      err.code = 'AI_WAITING';
-      throw err;
+      if (onThought) await onThought({ type: 'ai_failed', agent, model: brain.model, reason: brain.unavailableReason });
+      throw aiFailedError(agent, brain.unavailableReason);
     }
     if (onThought) await onThought({ type: 'ai_unavailable', agent, model: brain.model, reason: brain.unavailableReason });
     return null;
   }
-  brain.available = true;
+  brain.available = true; noteAi(brain, agent, 'success');
   const entry = {
     agent,
     model: result.model || brain.model,
@@ -258,22 +296,42 @@ export async function collectThought(brain, aiThoughts, { agent, task, context }
   return entry;
 }
 
-/** Apply a Triager AI thought to deterministic tasks, safer choice wins. Returns overrides map. */
-export function applyTriagerThought(tasks, thought) {
+/** AI-decided triage: in required (--ai ollama) mode each task decision
+ * must come from the real Ollama Triager response. Code only safety-blocks:
+ * risky -> extreme; AI-chosen safe fix executes only if deterministically
+ * eligible (clear typo to one existing script), else downgraded to PR. */
+export function applyTriagerThought(tasks, thought, options = {}) {
+  const required = options.required === true;
   const overrides = {};
-  if (!thought) return overrides;
+  if (!thought) {
+    if (required && tasks.length) { noteAi(options.brain, 'triager', 'failed', 'no AI thought was returned'); throw aiFailedError('triager', 'no AI thought was returned'); }
+    return overrides;
+  }
   const perTask = new Map((thought.tasks || []).map((t) => [t.command, t.decision]));
   for (const task of tasks) {
-    const aiDecision = perTask.get(task.command) ?? (tasks.length === 1 ? thought.decision : null);
-    if (!aiDecision) continue;
-    const final = applyAiSafety(task.command, task.decision, aiDecision);
-    if (final !== task.decision) {
-      task.aiDecision = aiDecision;
-      task.decision = final;
-      task.reason += ' AI Triager disagreed with a safe fix, so the safer PR proposal was chosen (code-enforced).';
+    const raw = perTask.get(task.command) ?? (tasks.length === 1 ? thought.decision : null);
+    const aiDecision = ['safe_auto_fix', 'propose_in_pr', 'extreme_human_approval'].includes(raw) ? raw : null;
+    if (!aiDecision) {
+      if (required) { noteAi(options.brain, 'triager', 'failed', `Ollama response gave no decision for '${task.command}'`); throw aiFailedError('triager', `Ollama response gave no decision for '${task.command}'`); }
+      continue;
+    }
+    const eligible = task.decision; // deterministic safety eligibility only, not the decision
+    let final = aiDecision;
+    let safetyBlocked = false;
+    if (isRiskyCommand(task.command)) { final = 'extreme_human_approval'; safetyBlocked = aiDecision !== final; }
+    else if (aiDecision === 'safe_auto_fix' && eligible !== 'safe_auto_fix') { final = 'propose_in_pr'; safetyBlocked = true; }
+    task.aiDecision = aiDecision;
+    task.decisionSource = 'ollama';
+    task.safetyBlocked = safetyBlocked;
+    if (final !== task.decision) overrides[task.command] = final;
+    task.decision = final;
+    task.requiresHumanApproval = final === 'extreme_human_approval';
+    task.reason = `Ollama Triager chose ${aiDecision} for '${task.command}'${safetyBlocked ? `; safety block changed execution to ${final}` : ''}. ${task.reason}`;
+    if (final === 'propose_in_pr') {
       task.proposedAction = `Propose in PR: maintainer reviews 'npm run ${task.command}' before merging. No executable script is invented.`;
       task.suggestion = `Maintainer: add a real "${task.command}" script, or update the README line before merging.`;
-      overrides[task.command] = final;
+    } else if (final === 'extreme_human_approval') {
+      task.proposedAction = 'Extreme human approval required. Never invent, auto-fix, or run this command.';
     }
   }
   return overrides;
@@ -290,14 +348,18 @@ export function recountTriage(tasks) {
 }
 
 export function formatAiThoughts(aiThoughts, aiStatus) {
-  if (!aiThoughts?.length) {
-    return aiStatus?.available === false
-      ? `## AI agent thoughts (Ollama)\n- AI unavailable this run: ${aiStatus.reason || 'Ollama not reachable.'} Deterministic safety pipeline completed the work; no AI thought is claimed.\n`
-      : '';
-  }
-  const lines = aiThoughts.map((t, i) =>
-    `${i + 1}. **${t.agent}** (${t.model}${t.decision ? `, decision: ${t.decision}` : ''}${typeof t.confidence === 'number' ? `, confidence: ${t.confidence}` : ''}): ${t.thought}`);
-  return `## AI agent thoughts (Ollama handoff chain)\nEach agent received the previous agents' thoughts and handed a better solution to the next. Code-enforced safety rails verified every AI decision.\n${lines.join('\n')}\n`;
+  const s = aiStatus || { ai_status: aiThoughts?.length ? 'working' : 'failed', model: null, lastError: null, perAgent: {}, totals: null };
+  const status = s.ai_status || s.status || 'failed';
+  const lines = [`## AI status (Ollama)`, `- ai_status: **${status}**`, `- Model: ${s.model || 'unknown'}`];
+  if (s.lastError) lines.push(`- Last AI error: ${s.lastError}`);
+  if (status === 'failed') lines.push(`- **AI FAILED - task blocked, not solved by AI.** No fake thought or canned success is claimed.`);
+  if (status === 'waiting') lines.push(`- AI waiting for Ollama to respond; task is not solved until it does.`);
+  const per = Object.entries(s.perAgent || {}).map(([a, c]) => `${a} success ${c.success} / fail ${c.fail} / waiting ${c.waiting}`).join('; ');
+  if (per) lines.push(`- Per-agent AI thoughts: ${per}`);
+  lines.push('', '## AI agent thoughts (exact Ollama response summaries)');
+  if (!aiThoughts?.length) lines.push('- none. No AI response was received, so no AI thought is claimed.');
+  else aiThoughts.forEach((th, i) => lines.push(`${i + 1}. **${th.agent}** (${th.model}${th.decision ? `, decision: ${th.decision}` : ''}${typeof th.confidence === 'number' ? `, confidence: ${th.confidence}` : ''}): ${th.summary || th.thought}`));
+  return lines.join('\n') + '\n';
 }
 
 export function validSpokenSummary(text) {

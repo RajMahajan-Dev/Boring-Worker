@@ -138,7 +138,9 @@ test('pipeline: Ollama unreachable falls back deterministic, still solves', asyn
   assert.strictEqual(result.status, 'passed');
   assert.strictEqual(result.aiThoughts.length, 0);
   assert.strictEqual(result.aiStatus.available, false);
-  assert.ok(result.markdown.includes('AI unavailable'));
+  assert.ok(result.markdown.includes('ai_status: **failed**'));
+  assert.strictEqual(result.aiStatus.ai_status, 'failed');
+  assert.ok(result.aiStatus.lastError);
   await fs.rm(dir, { recursive: true, force: true });
 });
 
@@ -186,7 +188,47 @@ test('ai-brain required: truly unavailable blocks task, README never edited by f
   const events = [];
   const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs'), onEvent: (e) => events.push(e) });
   assert.strictEqual(result.status, 'failed');
-  assert.ok(events.some((e) => e.event === 'ai_waiting'));
+  assert.ok(events.some((e) => e.event === 'ai_failed' && e.ai_status === 'failed'));
+  assert.strictEqual(result.aiStatus.ai_status, 'failed');
+  assert.ok(result.markdown.includes('AI FAILED - task blocked'));
   assert.strictEqual(await fs.readFile(path.join(dir, 'README.md'), 'utf8'), 'Run npm run tests.');
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('ai status: success counts per agent, AI decision drives execution', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  // AI chooses propose even though typo is safe-eligible: AI decision wins.
+  const brain = stubBrain({ triager: { tasks: [{ command: 'tests', decision: 'propose_in_pr' }] } });
+  brain.required = true;
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs') });
+  assert.strictEqual(result.aiStatus.ai_status, 'working');
+  assert.strictEqual(result.aiStatus.perAgent.triager.success, 1);
+  assert.strictEqual(result.results.triager.tasks[0].decisionSource, 'ollama');
+  assert.strictEqual(result.summary.appliedChanges, 0);
+  assert.ok(result.markdown.includes('exact Ollama response summaries'));
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('ai status: required AI with no per-task decision = AI FAILED, nothing solved', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const brain = stubBrain({ triager: { tasks: [] } }); brain.required = true;
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs') });
+  assert.strictEqual(result.status, 'failed');
+  assert.strictEqual(result.aiStatus.ai_status, 'failed');
+  assert.ok(result.markdown.includes('AI FAILED - task blocked'));
+  assert.strictEqual(await fs.readFile(path.join(dir, 'README.md'), 'utf8'), 'Run npm run tests.');
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('continuous: Ollama failure writes morning report AI FAILED blocked', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const brain = createAiBrain({ ai: 'ollama', aiRetryDelayMs: 1, aiMaxWaitMs: 20, aiHealthTimeoutMs: 10,
+    fetchImpl: async () => { throw new Error('refused'); } });
+  const result = await runContinuous({ repositoryPath: dir, applySafe: true, durationMs: 100, quiet: true,
+    runsDir: path.join(dir, '_runs'), logsDir: path.join(dir, '_logs'), aiBrain: brain, sync: false });
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.aiStatus.ai_status, 'failed');
+  assert.ok(result.markdown.includes('AI FAILED - task blocked'));
+  assert.strictEqual(result.counts.solved, 0);
   await fs.rm(dir, { recursive: true, force: true });
 });

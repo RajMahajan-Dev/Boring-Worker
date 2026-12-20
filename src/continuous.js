@@ -8,7 +8,7 @@ import { fixSingleTask } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
-import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary } from './ai-brain.js';
+import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
 import { runScoutExtras, formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 
@@ -67,6 +67,7 @@ function markdown(state, status, summaryText) {
     '## Morning report',
     `- Pull request: ${state.pullRequest?.prUrl || PR_URL_PLACEHOLDER}`,
     `- Solved: ${state.completed.length ? state.completed.map((t) => `${t.from} -> ${t.to}`).join(', ') : 'none applied yet'}`,
+    `- AI status: ${state.aiStatus?.ai_status || state.aiStatus?.status || 'waiting'} (model ${state.aiStatus?.model || 'unknown'}${state.aiStatus?.lastError ? `, last error: ${state.aiStatus.lastError}` : ''})`,
     `- SonarQube open issues: ${state.scoutExtras?.counts?.sonarIssues ?? 0}; broken README links: ${state.scoutExtras?.counts?.brokenLinks ?? 0} (proposed in PR, no fix invented)`, '',
     '## Solved one by one',
     ...(state.completed.length ? state.completed.map((t, i) => `${i + 1}. ${t.from} -> ${t.to} (applied, verified)`) : ['- none']), '',
@@ -125,7 +126,8 @@ class ContinuousRun {
       decision: fields.decision ?? null,
       fromAgent: fields.fromAgent ?? null, toAgent: fields.toAgent ?? null,
       task: fields.task ?? null, command: fields.command ?? null,
-      aiThought: fields.aiThought ?? null, model: fields.model ?? null,
+      aiThought: fields.aiThought ?? null, model: fields.model ?? this.brain?.model ?? null,
+      ai_status: this.aiStatus().ai_status, aiStatus: this.aiStatus(), aiLastError: this.aiStatus().lastError,
       counts: continuousCounts(this.state),
       queue: this.state.queue.map((t) => t.command),
       currentTask: this.state.currentTask,
@@ -157,9 +159,7 @@ class ContinuousRun {
 
   processedKey(task) { return `${task.command}:${task.decision}`; }
 
-  aiStatus() {
-    return { enabled: this.brain.enabled !== false, available: this.brain.available, model: this.brain.model, host: this.brain.host, reason: this.brain.unavailableReason || null };
-  }
+  aiStatus() { return aiStatusSnapshot(this.brain, this.state.aiThoughts || []); }
 
   async ensureAi() {
     if (this.brain.enabled === false) {
@@ -173,8 +173,8 @@ class ContinuousRun {
         await this.emit('ai_waiting', { status: 'waiting', summary: `AI waiting for Ollama warmup (attempt ${evt.attempt}): ${evt.reason}` });
       });
       this.state.aiStatus = this.aiStatus();
-      await this.emit(available ? 'ai_available' : this.brain.required ? 'ai_waiting' : 'ai_unavailable', { status: available ? 'available' : this.brain.required ? 'waiting' : 'fallback',
-        summary: available ? `Ollama AI brain ready: ${this.brain.model} at ${this.brain.host}. Agents hand thoughts to each other.` : this.brain.required ? `AI waiting: ${this.brain.unavailableReason}. Tasks block until Ollama responds; no deterministic fallback.` : `AI unavailable, deterministic fallback: ${this.brain.unavailableReason}` });
+      await this.emit(available ? 'ai_available' : this.brain.required ? 'ai_failed' : 'ai_unavailable', { status: available ? 'working' : 'failed',
+        summary: available ? `Ollama AI brain ready: ${this.brain.model} at ${this.brain.host}. Agents hand thoughts to each other.` : this.brain.required ? `AI FAILED - task blocked, not solved: ${this.brain.unavailableReason}. No deterministic fallback.` : `AI FAILED (not required this run), deterministic fallback: ${this.brain.unavailableReason}` });
     }
   }
 
@@ -185,6 +185,8 @@ class ContinuousRun {
           summary: `${agent} AI thought (${evt.model}): ${evt.thought}` });
       } else if (evt.type === 'ai_waiting') {
         await this.emit('ai_waiting', { agent, status: 'waiting', summary: `AI waiting for Ollama (${agent}, attempt ${evt.attempt || 'final'}): ${evt.reason}. No deterministic fallback.` });
+      } else if (evt.type === 'ai_failed') {
+        await this.emit('ai_failed', { agent, status: 'failed', error: evt.reason, summary: `AI FAILED - task blocked, not solved (${agent}): ${evt.reason}` });
       } else {
         await this.emit('ai_unavailable', { agent, status: 'fallback', summary: `AI unavailable, deterministic fallback: ${evt.reason}` });
       }
@@ -354,8 +356,8 @@ class ContinuousRun {
         await this.think('scout', `Interpret these missing README commands and hand your reasoning to Triager: ${fresh.map((t) => t.command).join(', ')}`,
           { missing: scout.missing, scriptKeys: scout.scriptKeys });
         const triagerThought = await this.think('triager', 'Classify each missing command and give per-task decisions in tasks[]. Build on Scout thought.',
-          { missing: scout.missing, scriptKeys: scout.scriptKeys, deterministicTasks: fresh.map((t) => ({ command: t.command, decision: t.decision, reason: t.reason })) });
-        this.decisionOverrides = { ...(this.decisionOverrides || {}), ...applyTriagerThought(fresh, triagerThought) };
+          { missing: scout.missing, scriptKeys: scout.scriptKeys, facts: fresh.map((t) => ({ command: t.command, risky: Boolean(t.extreme), proposedAction: t.proposedAction })) });
+        this.decisionOverrides = { ...(this.decisionOverrides || {}), ...applyTriagerThought(fresh, triagerThought, { required: this.brain.required === true, brain: this.brain }) };
         triage.summary = recountTriage(triage.tasks);
       }
       await this.emit('agent_completed', { agent: 'triager', status: 'completed', summary: `${triage.summary.safeAutoFix} safe auto-fix, ${triage.summary.proposeInPr || 0} propose in PR, ${triage.summary.extremeHumanApproval || 0} extreme approval.` });
@@ -609,9 +611,26 @@ class ContinuousRun {
       await this.checkpoint();
       return finalResult;
     } catch (err) {
-      this.state.status = 'failed';
+      const aiFailed = err.code === 'AI_FAILED';
+      this.state.status = aiFailed ? 'blocked' : 'failed';
       this.state.finishedAt = now();
-      try { await this.emit('run_failed', { status: 'failed', summary: `Continuous mode failed: ${err.message}`, error: err.message }); } catch { /* keep original error */ }
+      this.state.aiStatus = this.aiStatus();
+      try {
+        const summaryText = aiFailed ? `AI FAILED. Task blocked, not solved. ${this.aiStatus().lastError || err.message}` : spoken(this.state, 'failed');
+        const report = markdown(this.state, this.state.status, summaryText);
+        await fs.mkdir(this.runDir, { recursive: true });
+        await fs.writeFile(safeJoinInside(this.runDir, 'report.md'), report, 'utf8');
+        const failResult = { agent: 'nightshift-continuous', runId: this.state.runId, status: this.state.status, ai_status: this.aiStatus().ai_status,
+          repositoryPath: this.state.repositoryPath, mode: this.state.mode, startedAt: this.state.startedAt, finishedAt: this.state.finishedAt,
+          counts: continuousCounts(this.state), completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked,
+          queue: this.state.queue, spokenSummary: summaryText, markdown: report, aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(),
+          logPath: safeJoinInside(this.runDir, 'events.jsonl'), checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'), error: err.message };
+        await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(failResult, null, 2), 'utf8');
+        await fs.mkdir(this.logsDir, { recursive: true });
+        await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(failResult, null, 2), 'utf8');
+        await this.emit('run_failed', { status: this.state.status, summary: aiFailed ? `AI FAILED - task blocked, not solved: ${err.message}` : `Continuous mode failed: ${err.message}`, error: err.message });
+        if (aiFailed) { await this.checkpoint(); return failResult; }
+      } catch { /* keep original error */ }
       throw err;
     }
   }

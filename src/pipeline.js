@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, resolveFileInsideRoot } from './safe-path.js';
-import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary } from './ai-brain.js';
+import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { runScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 
 
@@ -125,7 +125,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const brain = options.aiBrain || createAiBrain(options);
   const aiThoughts = [];
   let decisionOverrides = {};
-  const aiStatus = () => ({ enabled: brain.enabled !== false, available: brain.available, model: brain.model, host: brain.host, reason: brain.unavailableReason || null });
+  const aiStatus = () => aiStatusSnapshot(brain, aiThoughts);
   let prContext = null;
   let scoutExtras = null;
   
@@ -139,7 +139,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     }
   };
 
-  const log = async (entry) => { const err = await writeLogEntry(entry, logFilePath); emit(entry); return err; };
+  const log = async (entry) => { const s = aiStatus(); Object.assign(entry, { ai_status: s.ai_status, aiStatus: s, model: entry.model ?? s.model, aiLastError: s.lastError }); const err = await writeLogEntry(entry, logFilePath); emit(entry); return err; };
   const decision = async (fromAgent, toAgent, decisionValue, summary) => {
     const entry = { ...createLogEntry(runId, 'decision', fromAgent, decisionValue, repositoryPath, mode, null, summary), decision: decisionValue, fromAgent, toAgent, message: summary };
     await log(entry);
@@ -153,6 +153,8 @@ export async function runPipeline(repositoryPath, options = {}) {
         aiThought: evt.thought, model: evt.model, decision: evt.decision, confidence: evt.confidence });
     } else if (evt.type === 'ai_waiting') {
       await log(createLogEntry(runId, 'ai_waiting', agent, 'waiting', repositoryPath, mode, null, `AI waiting for Ollama (${agent}, attempt ${evt.attempt || 'final'}): ${evt.reason}. No deterministic fallback.`));
+    } else if (evt.type === 'ai_failed') {
+      await log(createLogEntry(runId, 'ai_failed', agent, 'failed', repositoryPath, mode, null, `AI FAILED - task blocked, not solved (${agent}): ${evt.reason}`, evt.reason));
     } else {
       await log(createLogEntry(runId, 'ai_unavailable', agent, 'fallback', repositoryPath, mode, null, `AI unavailable, deterministic fallback: ${evt.reason}`));
     }
@@ -161,8 +163,8 @@ export async function runPipeline(repositoryPath, options = {}) {
     const available = await brain.ensure(async (evt) => {
       await log(createLogEntry(runId, 'ai_waiting', null, 'waiting', repositoryPath, mode, null, `AI waiting for Ollama warmup (attempt ${evt.attempt}): ${evt.reason}`));
     });
-    await log(createLogEntry(runId, available ? 'ai_available' : brain.required ? 'ai_waiting' : 'ai_unavailable', null, available ? 'available' : brain.required ? 'waiting' : 'fallback', repositoryPath, mode, null,
-      available ? `Ollama AI brain ready: ${brain.model} at ${brain.host}. Agents hand thoughts to each other.` : brain.required ? `AI waiting: ${brain.unavailableReason}. Tasks block until Ollama responds; no deterministic fallback.` : `AI unavailable, deterministic fallback: ${brain.unavailableReason}`));
+    await log(createLogEntry(runId, available ? 'ai_available' : brain.required ? 'ai_failed' : 'ai_unavailable', null, available ? 'working' : 'failed', repositoryPath, mode, null,
+      available ? `Ollama AI brain ready: ${brain.model} at ${brain.host}. Agents hand thoughts to each other.` : brain.required ? `AI FAILED - task blocked, not solved: ${brain.unavailableReason}. No deterministic fallback.` : `AI FAILED (not required this run), deterministic fallback: ${brain.unavailableReason}`));
   } else if (brain.enabled === false) {
     await log(createLogEntry(runId, 'ai_unavailable', null, 'disabled', repositoryPath, mode, null, 'AI disabled (--no-ai). Deterministic pipeline only.'));
   }
@@ -170,7 +172,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     prContext = await preparePrBranch(safeRepositoryPath, runId);
     await log(createLogEntry(runId, 'pr_branch', 'fixer', prContext.ok ? 'prepared' : 'failed', repositoryPath, mode, null,
       prContext.ok ? `PR branch ${prContext.branch} prepared. Agents never push to main.` : `PR branch failed: ${prContext.error}`));
-    if (!prContext.ok) return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, prContext.error, runId, logFilePath);
+    if (!prContext.ok) return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, prContext.error, runId, logFilePath, { aiStatus: aiStatus(), aiThoughts });
   }
   
   // 1. Scout
@@ -217,7 +219,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       summary: `Scout failed: ${err.message}`
     });
     await log(createLogEntry(runId, 'agent_failed', 'scout', 'failed', repositoryPath, mode, scoutEndTime - scoutStartTime, `Scout failed: ${err.message}`, err.message));
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath, { aiStatus: aiStatus(), aiThoughts });
   }
   
   // 2. Triager
@@ -229,8 +231,8 @@ export async function runPipeline(repositoryPath, options = {}) {
     triageResult = triageScoutResult(scoutResult);
     if (triageResult.tasks.length) {
       const triagerThought = await think('triager', 'Classify each missing command and give per-task decisions in tasks[]. Build on Scout thought.',
-        { missing: scoutResult.missing, scriptKeys: scoutResult.scriptKeys, deterministicTasks: triageResult.tasks.map((t) => ({ command: t.command, decision: t.decision, reason: t.reason })) });
-      decisionOverrides = applyTriagerThought(triageResult.tasks, triagerThought);
+        { missing: scoutResult.missing, scriptKeys: scoutResult.scriptKeys, facts: triageResult.tasks.map((t) => ({ command: t.command, risky: Boolean(t.extreme), proposedAction: t.proposedAction })) });
+      decisionOverrides = applyTriagerThought(triageResult.tasks, triagerThought, { required: brain.required === true, brain });
       triageResult.summary = recountTriage(triageResult.tasks);
     }
     const triageEndTime = Date.now();
@@ -260,7 +262,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       summary: `Triager failed: ${err.message}`
     });
     await log(createLogEntry(runId, 'agent_failed', 'triager', 'failed', repositoryPath, mode, triageEndTime - triageStartTime, `Triager failed: ${err.message}`, err.message));
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath, { aiStatus: aiStatus(), aiThoughts });
   }
   
   // 3. Fixer
@@ -299,7 +301,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       summary: `Fixer failed: ${err.message}`
     });
     await log(createLogEntry(runId, 'agent_failed', 'fixer', 'failed', repositoryPath, mode, fixEndTime - fixStartTime, `Fixer failed: ${err.message}`, err.message));
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath, { aiStatus: aiStatus(), aiThoughts });
   }
   
   // 4. Verifier
@@ -341,7 +343,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       summary: `Verifier failed: ${err.message}`
     });
     await log(createLogEntry(runId, 'agent_failed', 'verifier', 'failed', repositoryPath, mode, verifierEndTime - verifierStartTime, `Verifier failed: ${err.message}`, err.message));
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath, { aiStatus: aiStatus(), aiThoughts });
   }
   
   // 5. Reporter
@@ -383,7 +385,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       summary: `Reporter failed: ${err.message}`
     });
     await log(createLogEntry(runId, 'agent_failed', 'reporter', 'failed', repositoryPath, mode, reporterEndTime - reporterStartTime, `Reporter failed: ${err.message}`, err.message));
-    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath);
+    return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, err.message, runId, logFilePath, { aiStatus: aiStatus(), aiThoughts });
   }
   
   const finishedAt = new Date().toISOString();
@@ -512,10 +514,10 @@ export async function runPipeline(repositoryPath, options = {}) {
   return finalObject;
 }
 
-function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, errorMsg, runId, logFilePath) {
+function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, errorMsg, runId, logFilePath, ai = {}) {
   const finishedAt = new Date().toISOString();
   const durationMs = Date.now() - startTime;
-  const markdown = `# Marigold Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nMarigold could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${errorMsg}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`;
+  const markdown = `# Marigold Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nMarigold could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${errorMsg}\n\n${formatAiThoughts(ai.aiThoughts || [], ai.aiStatus)}\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`;
   
   const fullResult = {
     status: 'failed',
@@ -540,6 +542,7 @@ function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline,
   return {
     agent: 'nightshift',
     status: 'failed',
+    ai_status: ai.aiStatus?.ai_status || 'failed', aiStatus: ai.aiStatus || null, aiThoughts: ai.aiThoughts || [],
     repositoryPath,
     mode,
     startedAt,

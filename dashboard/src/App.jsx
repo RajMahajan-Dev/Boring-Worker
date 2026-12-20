@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense, memo } from 'react'
 import { AgentRelay } from './components/AgentRelay'
 import { SignalOrb } from './components/SignalOrb'
-import { AnimatedList } from './components/AnimatedList'
+import AnimatedList from './components/AnimatedList'
 import { StatusMark } from './components/StatusMark'
 import { ThoughtLine } from './components/ThoughtLine'
 import { SpotlightCard } from './components/SpotlightCard'
@@ -97,17 +97,25 @@ function InsightsChart({ insights }) {
   const fmtUptime = (ms) => ms == null ? '—' : ms < 60000 ? `${Math.round(ms / 1000)}s` : ms < 3600000 ? `${Math.round(ms / 60000)}m` : `${(ms / 3600000).toFixed(1)}h`
   return (
     <div className="insights">
-      {pts.length > 1 ? (
+      {insights.severityPoints?.length ? (
         <div className="insights-ribbons">
-          <ActivityRibbon data={pts.map((p) => ({ label: new Date(p.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), value: p.heartbeats }))} label="Heartbeat checks" unit="checks" color="#e879f9" width="100%" height={130} />
-          <ActivityRibbon data={pts.map((p) => ({ label: new Date(p.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), value: p.solved }))} label="Tasks solved" unit="tasks" color="#4ade80" width="100%" height={130} />
+          <ActivityRibbon data={insights.severityPoints.map((p) => ({ label: `${p.x}`, value: p.y }))} label="Severity" unit="" color="#e879f9" width="100%" height={150} />
+          <div className="severity-bars" aria-label="Severity bars">
+            <div className="segmented-bar" aria-hidden="true">{[['#4ade80', insights.severityCounts.simple], ['#fbbf24', insights.severityCounts.complex], ['#fb7185', insights.severityCounts.extreme]].map(([c, n], i) => <i key={i} style={{ background: c, flexGrow: Math.max(n, 0.15) }} />)}</div>
+            {[['Simple', insights.severityCounts.simple, '#4ade80'], ['Complex', insights.severityCounts.complex, '#fbbf24'], ['Extreme', insights.severityCounts.extreme, '#fb7185']].map(([label, n, color]) => (
+              <div key={label} className="severity-bar"><span>{label}</span><div className="severity-track"><i style={{ width: `${Math.min(100, n * 20)}%`, background: color }} /></div><strong>{n}</strong></div>
+            ))}
+            <p className="empty-state">X: Number of tasks · Y: Severity</p>
+          </div>
         </div>
-      ) : <p className="empty-state">Graph appears from real heartbeat/task events once Continuous Mode runs.</p>}
+      ) : <p className="empty-state">X: Number of tasks · Y: Severity. Graph appears from real task events once Continuous Mode runs.</p>}
       <div className="insight-stats">
         <div><span>Last sync</span><strong>{insights.lastSync ? new Date(insights.lastSync).toLocaleTimeString() : '—'}</strong></div>
         <div><span>Commits pulled</span><strong>{insights.commitsPulled}</strong></div>
         <div><span>Tasks solved</span><strong>{insights.tasksSolved}</strong></div>
-        <div><span>AI thoughts</span><strong>{insights.aiThoughts}</strong></div>
+        <div><span>AI status</span><strong>{insights.aiStatus ? `${insights.aiStatus.ai_status} · ${insights.aiStatus.model || ''}` : 'waiting'}</strong></div>
+        <div><span>AI thoughts</span><strong>{insights.aiThoughts}{insights.aiStatus?.totals ? ` (ok ${insights.aiStatus.totals.success} / fail ${insights.aiStatus.totals.fail})` : ''}</strong></div>
+        {insights.aiStatus?.lastError && <div><span>Last AI error</span><strong>{insights.aiStatus.lastError}</strong></div>}
         <div><span>PR status</span><strong>{insights.prStatus}</strong></div>
         <div><span>SonarQube issues</span><strong>{insights.sonarIssues ?? '—'}</strong></div>
         <div><span>Broken links</span><strong>{insights.brokenLinks ?? '—'}</strong></div>
@@ -127,7 +135,9 @@ function humanLine(e) {
     case 'sync_blocked': return { who: 'router', text: 'Router: sync blocked, your changes are safe' }
     case 'file_changed': return { who: 'router', text: 'Router: file changed, solving now' }
     case 'ai_available': return { who: 'router', text: 'Router: Ollama AI brain ready' }
-    case 'ai_unavailable': return { who: 'router', text: 'Router: AI unavailable, safety pipeline continues' }
+    case 'ai_unavailable': return { who: 'router', text: 'Router: AI FAILED, safety pipeline continues (not AI-solved)' }
+    case 'ai_failed': return { who: 'router', text: 'Router: AI FAILED - task blocked, not solved' }
+    case 'ai_waiting': return { who: 'router', text: 'Router: AI waiting for Ollama' }
     case 'ai_thought': return { who: e.agent || 'router', text: `${cap(e.agent)} is thinking with AI and handing over` }
     case 'agent_started': return { who: e.agent, text: e.agent === 'scout' ? 'Scout is scanning README' : `${cap(e.agent)} started` }
     case 'agent_completed': return { who: e.agent, text: `${cap(e.agent)} finished: ${short(e.summary)}` }
@@ -155,13 +165,14 @@ function short(v) { const t = String(v || ''); return t.length > 90 ? `${t.slice
 function LiveActivity({ events, theme }) {
   const items = events.slice(-6).reverse().map((e, i) => {
     const line = humanLine(e)
-    return { id: `${e.timestamp}-${i}`, title: line.text, meta: new Date(e.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
+    const desc = line.text.includes(': ') ? line.text.split(': ').slice(1).join(': ') : line.text
+    return { id: `${e.timestamp}-${i}`, title: cap(line.who), description: desc.length > 52 ? `${desc.slice(0, 52)}…` : desc, meta: new Date(e.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
   })
   if (!items.length) return <p className="live-text">Quiet for now. Start Continuous Mode and Marigold will narrate here, simply.</p>
   return (
     <div>
-      <AnimatedList items={items} theme={theme} maxHeight="340px" width="100%" />
-      <a className="live-more" href="#/logs">Full logs →</a>
+      <AnimatedList items={items} animation="pop" theme={theme} accentColor={theme === 'dark' ? '#c084fc' : '#d97706'} radius={12} gap={6} width="100%" maxHeight={300} />
+      <a className="live-more" href="#/logs">View details ↗</a>
     </div>
   )
 }
@@ -322,6 +333,7 @@ export default function App() {
         <div className="liquid-chrome-overlay" />
       </div>
       <div className="app-content">
+        <aside className="sidebar">
         <header className="header">
           <div className="header-left">
             <p className="eyebrow">WeMakeDevs Night Shift</p>
@@ -347,7 +359,8 @@ export default function App() {
             trackColor={theme === 'light' ? 'rgba(255,248,205,.55)' : 'rgba(76,29,149,.55)'} thumbColor={theme === 'light' ? '#fffdf0' : '#e9d5ff'} textColor={theme === 'light' ? '#5c501e' : '#e9d5ff'} activeTextColor={theme === 'light' ? '#3d3410' : '#2a1454'}
             aria-label="Dashboard pages" />
         </nav>
-
+        </aside>
+        <div className="content-col">
         <div className="run-controls" aria-label="Continuous Mode controls">
           <label>Hours
             <select value={hours} onChange={(e) => setHours(e.target.value)} disabled={control?.running} aria-label="Continuous run hours">
@@ -367,6 +380,13 @@ export default function App() {
 
         <div key={route} className="page-transition">
         {route === 'overview' ? (<>
+        <section className="metric-row" aria-label="Key metrics">
+          <div className="metric-card"><span>Tasks solved</span><strong>{insights.tasksSolved}</strong><em className="delta good">simple {insights.severityCounts.simple}</em></div>
+          <div className="metric-card"><span>PR</span><strong>{insights.prStatus}</strong><em className="delta">complex {insights.severityCounts.complex}</em></div>
+          <div className="metric-card"><span>Heartbeats</span><strong>{insights.heartbeats}</strong><em className="delta good">live</em></div>
+          <div className="metric-card"><span>AI status</span><strong>{insights.aiStatus?.ai_status || 'waiting'}</strong><em className={`delta ${insights.aiStatus?.ai_status === 'failed' ? 'bad' : 'good'}`}>ok {insights.aiStatus?.totals?.success ?? 0} / fail {insights.aiStatus?.totals?.fail ?? 0}</em></div>
+          <div className="metric-card"><span>Repo</span><strong>{repoStatus.label}</strong><em className="delta">extreme {insights.severityCounts.extreme}</em></div>
+        </section>
         <section className={`repo-status ${repoStatus.kind}`} aria-label="Repository status">
           <div>
             <span className="repo-status-label">Repository status</span>
@@ -395,21 +415,6 @@ export default function App() {
               )}
             </div>
           </Panel>
-
-          <Panel theme={theme} title="Live Activity" detailsHref="#/logs">
-            <LiveActivity events={liveEvents} theme={theme} />
-          </Panel>
-
-          {decisionPanel && (
-            <div className="approval-banner" role="alert">
-              <span><strong>Extreme approval needed:</strong> npm run {decisionPanel.command} is risky. Nothing runs without you.</span>
-              <span className="approval-banner-actions">
-                <button className="btn btn-secondary" onClick={() => handleDecision('deny')}>Reject</button>
-                <button className="btn btn-primary" onClick={() => handleDecision('allow')}>Approve</button>
-                <a className="view-details" href="#/decisions">Details</a>
-              </span>
-            </div>
-          )}
 
           <Panel theme={theme} title="Agent Status" full detailsHref="#/agents">
             <Suspense fallback={null}><AnimatedContent className="agent-cards" distance={60} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once>
@@ -445,6 +450,10 @@ export default function App() {
             </AnimatedContent></Suspense>
           </Panel>
 
+          <Panel theme={theme} title="Live Activity">
+            <LiveActivity events={liveEvents} theme={theme} />
+          </Panel>
+
           <Panel theme={theme} title="Report & Audio" spotlight="#ffb3ab" detailsHref="#/report">
             {pipelineResult ? (
               <div className="report-compact">
@@ -464,6 +473,17 @@ export default function App() {
               </div>
             ) : <p className="empty-state">Run Night Shift to generate a report.</p>}
           </Panel>
+          {decisionPanel && (
+            <div className="approval-banner" role="alert">
+              <span><strong>Extreme approval needed:</strong> npm run {decisionPanel.command} is risky. Nothing runs without you.</span>
+              <span className="approval-banner-actions">
+                <button className="btn btn-secondary" onClick={() => handleDecision('deny')}>Reject</button>
+                <button className="btn btn-primary" onClick={() => handleDecision('allow')}>Approve</button>
+                <a className="view-details" href="#/decisions">Details</a>
+              </span>
+            </div>
+          )}
+
         </main>
         </>) : (
           <section className="detail-page">
@@ -583,6 +603,7 @@ export default function App() {
           </div>
         )}
         <footer className="footer"><span>Built by Raj Mahajan</span><span className="footer-links"><a href="https://www.linkedin.com/in/rajmahajan2151" target="_blank" rel="noopener noreferrer">LinkedIn</a><a href="https://github.com/RajMahajan-Dev" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://github.com/RajMahajan-Dev/Boring-Worker" target="_blank" rel="noopener noreferrer">Repository</a></span></footer>
+        </div>
       </div>
     </div>
   )

@@ -231,6 +231,15 @@ export function deriveFlowState(events = [], continuousState = null) {
 export function deriveInsights(events = [], continuousState = null, result = null, now = Date.now()) {
   let solved = 0; let heartbeats = 0;
   const points = [];
+  // Severity graph data: X = number of tasks, Y = severity
+  // (1 simple/safe, 2 complex/propose, 3 extreme). Real task events only.
+  const severityPoints = [];
+  const severityCounts = { simple: 0, complex: 0, extreme: 0 };
+  let taskCount = 0;
+  for (const e of events) {
+    const sev = e.event === 'task_completed' ? [1, 'simple'] : e.event === 'task_proposed' ? [2, 'complex'] : e.event === 'task_blocked' ? [3, 'extreme'] : null;
+    if (sev) { taskCount++; severityCounts[sev[1]]++; severityPoints.push({ x: taskCount, y: sev[0], severity: sev[1], command: e.command || null, t: new Date(e.timestamp).getTime() }); }
+  }
   for (const e of events) {
     if (e.event === 'task_completed') solved++;
     if (e.event === 'heartbeat') heartbeats++;
@@ -244,10 +253,12 @@ export function deriveInsights(events = [], continuousState = null, result = nul
   const uptimeMs = startedAt ? Math.max(0, (finishedAt ? new Date(finishedAt).getTime() : now) - new Date(startedAt).getTime()) : null;
   return {
     points: points.slice(-60),
+    severityPoints, severityCounts, heartbeats,
     lastSync: lastSyncEvent?.timestamp || null,
     commitsPulled: events.filter((e) => e.event === 'remote_update').length,
     tasksSolved: continuousState?.counts?.solved ?? result?.counts?.solved ?? solved,
     aiThoughts: continuousState?.aiThoughts?.length ?? result?.aiThoughts?.length ?? events.filter((e) => e.event === 'ai_thought').length,
+    aiStatus: continuousState?.aiStatus || result?.aiStatus || [...events].reverse().find((e) => e.aiStatus)?.aiStatus || null,
     prStatus: continuousState?.pullRequest?.status || result?.pullRequest?.status || (result?.status === 'pr_ready' ? 'ready to propose' : '—'),
     sonarIssues: continuousState?.scoutExtras?.counts?.sonarIssues ?? result?.scoutExtras?.counts?.sonarIssues ?? result?.summary?.sonarIssues ?? null,
     brokenLinks: continuousState?.scoutExtras?.counts?.brokenLinks ?? result?.scoutExtras?.counts?.brokenLinks ?? result?.summary?.brokenLinks ?? null,
