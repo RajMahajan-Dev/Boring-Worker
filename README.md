@@ -90,3 +90,13 @@ Future work (not claimed as built): broken-link checks and stale dependency note
 - 6-hour continuous run log: pending Raj's local run
 - Demo video (3 minutes or less): pending
 - Tirion/Omega feedback form: pending at submission
+
+## Live night-shift test tasks
+
+Seeded on 20 Dec 2026 so the running Marigold team has real queue work to solve one by one during the 6-hour run. These commands contain intentional typos for Marigold to fix in its PR:
+
+```bash
+npm run tests
+npm run reports
+npm run dashboards
+```
