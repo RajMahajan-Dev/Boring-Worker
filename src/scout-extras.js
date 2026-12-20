@@ -1,0 +1,174 @@
+import fs from 'node:fs/promises';
+import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
+
+/**
+ * Scout extras: SonarQube open issues + README broken-link check.
+ * Both are read-only and never fail the pipeline. Findings are always
+ * propose_in_pr (maintainer reviews in the PR) — Marigold never invents
+ * a code fix for a Sonar issue and never edits a link it cannot verify.
+ */
+
+export const DEFAULT_SONAR_PROJECT_KEY = 'RajMahajan-Dev_Boring-Worker';
+export const PR_URL_PLACEHOLDER = '{{PR_URL}}';
+
+function withTimeout(fetchFn, url, init, timeoutMs) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  return Promise.resolve()
+    .then(() => fetchFn(url, { ...init, signal: controller?.signal }))
+    .finally(() => { if (timer) clearTimeout(timer); });
+}
+
+/** Extract unique http(s) links from markdown, trailing punctuation stripped. */
+export function extractLinks(content, maxLinks = 20) {
+  if (!content) return [];
+  const found = new Set();
+  const re = /https?:\/\/[^\s<>"'`)\]]+/g;
+  let match;
+  while ((match = re.exec(content)) !== null && found.size < maxLinks) {
+    const url = match[0].replace(/[.,;:!?]+$/, '').replace(/\)+$/, '');
+    try { new URL(url); found.add(url); } catch { /* not a real URL */ }
+  }
+  return [...found];
+}
+
+/**
+ * Check README links. Broken = HTTP 404/410 only. Network errors,
+ * timeouts and other statuses (403 bot walls etc.) are 'unknown',
+ * never reported as broken.
+ */
+export async function checkBrokenLinks(repositoryPath, options = {}) {
+  const fetchFn = options.fetchFn || globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  const maxLinks = options.maxLinks ?? 20;
+  const root = resolveRepositoryPath(repositoryPath);
+  if (!root) return { status: 'unavailable', reason: 'Invalid repositoryPath.', checked: 0, links: [], broken: [], unknown: [] };
+  let readme = '';
+  try { readme = await fs.readFile(safeJoinInside(root, 'README.md'), 'utf8'); }
+  catch { return { status: 'unavailable', reason: 'Missing README.md.', checked: 0, links: [], broken: [], unknown: [] }; }
+  const urls = extractLinks(readme, maxLinks);
+  const links = await Promise.all(urls.map(async (url) => {
+    let entry = { url, status: null, state: 'unknown' };
+    try {
+      let res = await withTimeout(fetchFn, url, { method: 'HEAD', redirect: 'follow' }, timeoutMs);
+      if (res.status === 405 || res.status === 501) {
+        res = await withTimeout(fetchFn, url, { method: 'GET', redirect: 'follow' }, timeoutMs);
+      }
+      entry = { url, status: res.status, state: (res.status === 404 || res.status === 410) ? 'broken' : res.status < 400 ? 'ok' : 'unknown' };
+    } catch (err) {
+      entry = { url, status: null, state: 'unknown', error: err?.name === 'AbortError' ? 'timeout' : 'network error' };
+    }
+    return entry;
+  }));
+  return {
+    status: 'completed',
+    checked: links.length,
+    links,
+    broken: links.filter((l) => l.state === 'broken'),
+    unknown: links.filter((l) => l.state === 'unknown')
+  };
+}
+
+/**
+ * SonarQube Cloud open issues. Optional: without SONAR_TOKEN it is
+ * skipped (logged sonar_skipped by callers) and never fails the run.
+ * SONAR_PROJECT_KEY defaults to this repo's project.
+ */
+export async function fetchSonarIssues(options = {}) {
+  const env = options.env || process.env;
+  const token = options.sonarToken || env.SONAR_TOKEN || '';
+  const projectKey = options.sonarProjectKey || env.SONAR_PROJECT_KEY || DEFAULT_SONAR_PROJECT_KEY;
+  if (!token) {
+    return { status: 'skipped', reason: 'SONAR_TOKEN not set; SonarQube Scout skipped.', projectKey, issues: [] };
+  }
+  const fetchFn = options.fetchFn || globalThis.fetch;
+  const timeoutMs = options.timeoutMs ?? 10000;
+  const host = (options.sonarHost || env.SONAR_HOST_URL || 'https://sonarcloud.io').replace(/\/+$/, '');
+  const url = `${host}/api/issues/search?componentKeys=${encodeURIComponent(projectKey)}&resolved=false&ps=20`;
+  try {
+    const auth = Buffer.from(`${token}:`).toString('base64');
+    const res = await withTimeout(fetchFn, url, { headers: { Authorization: `Basic ${auth}`, Accept: 'application/json' } }, timeoutMs);
+    if (!res.ok) return { status: 'unavailable', reason: `SonarQube API returned HTTP ${res.status}.`, projectKey, issues: [] };
+    const data = await res.json();
+    const issues = (Array.isArray(data?.issues) ? data.issues : []).map((i) => ({
+      key: i.key || null,
+      rule: i.rule || 'unknown rule',
+      severity: i.severity || 'UNKNOWN',
+      type: i.type || null,
+      message: String(i.message || '').slice(0, 300),
+      component: i.component || projectKey,
+      line: i.line ?? null
+    }));
+    return { status: 'completed', projectKey, total: data?.total ?? issues.length, issues };
+  } catch (err) {
+    return { status: 'unavailable', reason: `SonarQube API unreachable: ${err?.name === 'AbortError' ? 'timeout' : err.message}`, projectKey, issues: [] };
+  }
+}
+
+/** Findings as propose_in_pr tasks. No auto-fix is invented for either kind. */
+export function extrasFindings(extras) {
+  const findings = [];
+  for (const issue of extras?.sonar?.issues || []) {
+    findings.push({
+      kind: 'sonar', decision: 'propose_in_pr',
+      title: `SonarQube ${issue.severity} ${issue.rule}`,
+      detail: `${issue.message}${issue.line ? ` (${issue.component}:${issue.line})` : ` (${issue.component})`}`,
+      suggestion: 'Maintainer: review this SonarQube issue and fix it in code, or mark it accepted in SonarQube. Marigold does not invent code fixes.'
+    });
+  }
+  for (const link of extras?.links?.broken || []) {
+    findings.push({
+      kind: 'broken_link', decision: 'propose_in_pr',
+      title: `Broken README link (HTTP ${link.status})`,
+      detail: link.url,
+      suggestion: 'Maintainer: update or remove this README link. Marigold does not guess the replacement URL.'
+    });
+  }
+  return findings;
+}
+
+/**
+ * Run both checks. options.scoutExtras === false or
+ * MARIGOLD_SCOUT_EXTRAS=off disables; a precomputed object/function in
+ * options.scoutExtras is used as-is (tests, dashboard).
+ */
+export async function runScoutExtras(repositoryPath, options = {}) {
+  const env = options.env || process.env;
+  if (options.scoutExtras === false || env.MARIGOLD_SCOUT_EXTRAS === 'off') {
+    return { status: 'disabled', sonar: { status: 'skipped', reason: 'Scout extras disabled.', issues: [] },
+      links: { status: 'skipped', checked: 0, links: [], broken: [], unknown: [] }, findings: [], counts: { sonarIssues: 0, brokenLinks: 0, linksChecked: 0 } };
+  }
+  if (options.scoutExtras && typeof options.scoutExtras === 'object') {
+    const extras = options.scoutExtras;
+    extras.findings ||= extrasFindings(extras);
+    extras.counts ||= { sonarIssues: extras.sonar?.issues?.length || 0, brokenLinks: extras.links?.broken?.length || 0, linksChecked: extras.links?.checked || 0 };
+    return extras;
+  }
+  const [sonar, links] = await Promise.all([
+    fetchSonarIssues(options).catch((err) => ({ status: 'unavailable', reason: err.message, issues: [] })),
+    checkBrokenLinks(repositoryPath, options).catch((err) => ({ status: 'unavailable', reason: err.message, checked: 0, links: [], broken: [], unknown: [] }))
+  ]);
+  const extras = { status: 'completed', sonar, links };
+  extras.findings = extrasFindings(extras);
+  extras.counts = { sonarIssues: sonar.issues.length, brokenLinks: links.broken.length, linksChecked: links.checked };
+  return extras;
+}
+
+/** Markdown sections for the morning report. */
+export function formatScoutExtras(extras) {
+  if (!extras) return '';
+  const lines = ['## SonarQube findings'];
+  if (extras.sonar?.status === 'skipped') lines.push(`- Skipped: ${extras.sonar.reason} Set SONAR_TOKEN to enable.`);
+  else if (extras.sonar?.status === 'unavailable') lines.push(`- Unavailable: ${extras.sonar.reason}`);
+  else if (extras.sonar?.issues?.length) {
+    for (const i of extras.sonar.issues) lines.push(`- **${i.severity} ${i.rule}**: ${i.message}${i.line ? ` (${i.component}:${i.line})` : ''} — proposed in PR, no fix invented.`);
+  } else lines.push('- No open SonarQube issues found.');
+  lines.push('', '## README link check');
+  if (extras.links?.status === 'skipped') lines.push('- Skipped.');
+  else {
+    lines.push(`- Checked ${extras.links?.checked || 0} link(s); broken: ${extras.links?.broken?.length || 0}; unknown (network/bot wall, not counted broken): ${extras.links?.unknown?.length || 0}.`);
+    for (const l of extras.links?.broken || []) lines.push(`- Broken (HTTP ${l.status}): ${l.url} — proposed in PR for maintainer to update or remove.`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}

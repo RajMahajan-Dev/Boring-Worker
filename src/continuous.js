@@ -10,6 +10,7 @@ import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-reques
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
 import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary } from './ai-brain.js';
 import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
+import { runScoutExtras, formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -63,12 +64,17 @@ function markdown(state, status, summaryText) {
     `Proposed in PR: ${c.proposed}`,
     `Blocked (extreme approval only): ${c.blocked}`,
     `Remaining in queue: ${c.remaining}`, '',
+    '## Morning report',
+    `- Pull request: ${state.pullRequest?.prUrl || PR_URL_PLACEHOLDER}`,
+    `- Solved: ${state.completed.length ? state.completed.map((t) => `${t.from} -> ${t.to}`).join(', ') : 'none applied yet'}`,
+    `- SonarQube open issues: ${state.scoutExtras?.counts?.sonarIssues ?? 0}; broken README links: ${state.scoutExtras?.counts?.brokenLinks ?? 0} (proposed in PR, no fix invented)`, '',
     '## Solved one by one',
     ...(state.completed.length ? state.completed.map((t, i) => `${i + 1}. ${t.from} -> ${t.to} (applied, verified)`) : ['- none']), '',
     '## Planned, not applied',
     ...(state.planned.length ? state.planned.map((t) => `- ${t.from} -> ${t.to}`) : ['- none']), '',
     '## Proposed in pull request (maintainer reviews before merging)',
-    ...((state.proposed || []).length ? state.proposed.map((t) => `- npm run ${t.command}: ${t.suggestion || t.reason}`) : ['- none']), '',
+    ...((state.proposed || []).length ? state.proposed.map((t) => t.kind ? `- ${t.title}: ${t.detail}. ${t.suggestion}` : `- npm run ${t.command}: ${t.suggestion || t.reason}`) : ['- none']), '',
+    ...(state.scoutExtras ? [formatScoutExtras(state.scoutExtras)] : []),
     '## Blocked, extreme human approval only',
     ...(state.blocked.length ? state.blocked.map((t) => `- npm run ${t.command}: ${t.reason}`) : ['- none']), '',
     '## Spoken summary', summaryText, '',
@@ -99,6 +105,8 @@ class ContinuousRun {
     this.syncUnavailableLogged = false;
     state.aiThoughts ||= [];
     state.sync ||= {};
+    state.scoutExtras ||= null;
+    state.findingsKeys ||= [];
     this.controlFile = options.controlFile
       ? (safeJoinInside(process.cwd(), options.controlFile) || options.controlFile)
       : safeJoinInside(this.logsDir, 'control.json');
@@ -228,7 +236,7 @@ class ContinuousRun {
   async publishPr(force = false) {
     if (!this.state.createPr || !this.state.prContext?.ok) return this.state.pullRequest || null;
     const c = continuousCounts(this.state);
-    const key = `${c.solved}/${c.proposed}/${c.blocked}/${c.planned}/${(this.state.aiThoughts || []).length}`;
+    const key = `${c.solved}/${c.proposed}/${c.blocked}/${c.planned}/${(this.state.aiThoughts || []).length}/${this.state.pullRequest?.prUrl || ''}`;
     if (!force && key === this.state.lastPublishedKey && this.state.pullRequest) return this.state.pullRequest;
     if (c.solved + c.proposed + c.blocked + c.planned === 0) return this.state.pullRequest || null;
     const status = c.blocked > 0 ? 'blocked' : c.proposed > 0 ? 'pr_ready' : c.planned > 0 ? 'fix_pending' : 'passed';
@@ -248,6 +256,11 @@ class ContinuousRun {
     });
     this.state.pullRequest = pullRequest;
     this.state.lastPublishedKey = key;
+    if (reportFile && pullRequest.prUrl) {
+      // Morning report on disk now carries the real PR link; the next
+      // publish (key includes prUrl) carries it into the PR too.
+      try { await fs.writeFile(safeJoinInside(this.state.prContext.root, reportFile), report.replaceAll(PR_URL_PLACEHOLDER, pullRequest.prUrl), 'utf8'); } catch { /* best-effort */ }
+    }
     this.state.marigoldDirty = false;
     await this.emit('pull_request', { agent: 'reporter', status: pullRequest.status,
       summary: pullRequest.status === 'pr_updated' ? `Pull request updated: ${pullRequest.prUrl || pullRequest.branch}`
@@ -290,6 +303,34 @@ class ContinuousRun {
       await sleep(this.controlPollMs);
     }
     return null;
+  }
+
+  /** SonarQube + broken-link Scout extras. Read-only, never fails the run. */
+  async refreshExtras() {
+    let extras;
+    try { extras = await runScoutExtras(this.state.repositoryPath, this.options); }
+    catch (err) { await this.emit('link_check', { agent: 'scout', status: 'unavailable', summary: `Scout extras unavailable: ${err.message}` }); return null; }
+    this.state.scoutExtras = extras;
+    if (extras.sonar.status === 'skipped') {
+      await this.emit('sonar_skipped', { agent: 'scout', status: 'skipped', summary: extras.sonar.reason });
+    } else {
+      await this.emit('sonar_issues', { agent: 'scout', status: extras.sonar.status,
+        summary: extras.sonar.status === 'completed' ? `SonarQube Scout found ${extras.counts.sonarIssues} open issue(s); proposed in PR, no fix invented.` : `SonarQube Scout unavailable: ${extras.sonar.reason}` });
+    }
+    await this.emit('link_check', { agent: 'scout', status: extras.links.status,
+      summary: `README link check: ${extras.counts.linksChecked} checked, ${extras.counts.brokenLinks} broken (404/410), ${extras.links.unknown?.length || 0} unknown. Broken links proposed in PR.` });
+    const seen = new Set(this.state.findingsKeys);
+    const fresh = extras.findings.filter((f) => !seen.has(`${f.kind}:${f.detail}`));
+    for (const f of fresh) {
+      this.state.findingsKeys.push(`${f.kind}:${f.detail}`);
+      (this.state.proposed ||= []).push({ ...f, command: f.title, finishedAt: now() });
+    }
+    if (fresh.length) {
+      await this.think('scout', `New SonarQube/broken-link findings (${fresh.length}) are propose_in_pr only. Explain them for Triager/Reporter; never invent a fix.`,
+        { findings: fresh });
+      await this.emit('task_proposed', { agent: 'reporter', status: 'pr_ready', summary: `${fresh.length} SonarQube/link finding(s) proposed in PR for maintainer review.`, decision: 'accepted', fromAgent: 'scout', toAgent: 'reporter' });
+    }
+    return extras;
   }
 
   async solvePhase() {
@@ -473,6 +514,7 @@ class ContinuousRun {
       this.state.watchState = 'solving';
       await this.emit('file_changed', { agent: 'scout', status: 'changed', summary: `${changed} changed. Solving immediately, no interval wait.` });
       await this.syncCheck();
+      await this.refreshExtras();
       const result = await this.solvePhase();
       await this.publishPr();
       baseline = await this.fileHashes();
@@ -501,6 +543,7 @@ class ContinuousRun {
         if (!this.state.prContext.ok) throw new Error(this.state.prContext.error);
       }
       await this.syncCheck();
+      await this.refreshExtras();
       let result = await this.solvePhase();
       await this.publishPr();
       if (result !== 'interrupted') result = await this.watchPhase();
@@ -515,13 +558,14 @@ class ContinuousRun {
       this.state.currentTask = null;
       const reporterThought = ['interrupted', 'stopped'].includes(status) ? null : await this.think('reporter',
         'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful about solved/proposed/blocked.',
-        { status, counts: c, completed: this.state.completed, proposed: this.state.proposed || [], blocked: this.state.blocked });
+        { status, counts: c, completed: this.state.completed, proposed: this.state.proposed || [], blocked: this.state.blocked, sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0, brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0 });
       const spokenSummary = validSpokenSummary(reporterThought?.summary) || spoken(this.state, status);
       let report = markdown(this.state, status, spokenSummary);
       let pullRequest = this.state.pullRequest || null;
       if (this.state.createPr && !['interrupted', 'stopped'].includes(status) && this.state.prContext?.ok) {
         await this.ensurePrBranch();
         pullRequest = await this.publishPr(true) || pullRequest;
+        report = report.replaceAll(PR_URL_PLACEHOLDER, pullRequest?.prUrl || 'not created in this run');
         if (pullRequest) report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
       }
       await fs.mkdir(this.runDir, { recursive: true });
@@ -532,14 +576,17 @@ class ContinuousRun {
         startedAt: this.state.startedAt, finishedAt: this.state.finishedAt,
         endTime: this.state.endTime, counts: c,
         completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked, pullRequest,
-        queue: this.state.queue, spokenSummary, markdown: report, aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(), baseBranch: this.state.baseBranch || null, lastRemoteHead: this.state.sync?.lastRemoteHead || null,
+        queue: this.state.queue, spokenSummary, markdown: report, scoutExtras: this.state.scoutExtras || null, aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(), baseBranch: this.state.baseBranch || null, lastRemoteHead: this.state.sync?.lastRemoteHead || null,
         logPath: safeJoinInside(this.runDir, 'events.jsonl'),
         checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'),
         summary: {
           missingCommands: [...(this.state.proposed || []), ...this.state.blocked].map((t) => t.command),
           safeAutoFix: c.solved + c.planned, proposeInPr: c.proposed,
           extremeHumanApproval: c.blocked, needsHuman: c.blocked,
-          plannedChanges: c.planned, appliedChanges: c.solved
+          plannedChanges: c.planned, appliedChanges: c.solved,
+          sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0,
+          brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0,
+          linksChecked: this.state.scoutExtras?.counts?.linksChecked || 0
         },
         timeline: ['scout', 'triager', 'fixer', 'verifier', 'reporter'].map((agent) => ({
           agent, status: status === 'passed' ? 'completed' : agent === 'reporter' ? status : 'completed',
@@ -582,7 +629,7 @@ export async function runContinuous(options = {}) {
     status: 'running', startedAt,
     endTime: new Date(Date.now() + durationMs).toISOString(),
     finishedAt: null, queue: [], completed: [], planned: [], proposed: [], blocked: [], prContext: null, pullRequest: null,
-    processedKeys: [], currentTask: null, watchState: 'solving', aiThoughts: [], aiStatus: null, sync: {}, baseBranch: options.baseBranch || null, marigoldDirty: false, lastPublishedKey: null,
+    processedKeys: [], scoutExtras: null, findingsKeys: [], currentTask: null, watchState: 'solving', aiThoughts: [], aiStatus: null, sync: {}, baseBranch: options.baseBranch || null, marigoldDirty: false, lastPublishedKey: null,
     lastEvent: null, updatedAt: startedAt, counts: null
   };
   return new ContinuousRun(options, state).run();

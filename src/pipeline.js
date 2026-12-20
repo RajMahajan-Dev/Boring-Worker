@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, resolveFileInsideRoot } from './safe-path.js';
 import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary } from './ai-brain.js';
+import { runScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 
 
 function generateRunId() {
@@ -126,6 +127,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   let decisionOverrides = {};
   const aiStatus = () => ({ enabled: brain.enabled !== false, available: brain.available, model: brain.model, host: brain.host, reason: brain.unavailableReason || null });
   let prContext = null;
+  let scoutExtras = null;
   
   const emit = (eventData) => {
     if (typeof onEvent === 'function') {
@@ -187,9 +189,18 @@ export async function runPipeline(repositoryPath, options = {}) {
     });
     await log(createLogEntry(runId, 'agent_completed', 'scout', 'completed', repositoryPath, mode, scoutEndTime - scoutStartTime, missingStr));
     await decision('scout', 'triager', 'accepted', 'Scout findings accepted by Triager.');
-    if (scoutResult.missing.length) {
-      await think('scout', `Interpret these missing README commands and hand your reasoning to Triager: ${scoutResult.missing.join(', ')}`,
-        { missing: scoutResult.missing, readmeCommands: scoutResult.readmeCommands, scriptKeys: scoutResult.scriptKeys });
+    scoutExtras = await runScoutExtras(safeRepositoryPath, options);
+    if (scoutExtras.sonar.status === 'skipped') {
+      await log(createLogEntry(runId, 'sonar_skipped', 'scout', 'skipped', repositoryPath, mode, null, scoutExtras.sonar.reason));
+    } else {
+      await log(createLogEntry(runId, 'sonar_issues', 'scout', scoutExtras.sonar.status, repositoryPath, mode, null,
+        scoutExtras.sonar.status === 'completed' ? `SonarQube Scout found ${scoutExtras.counts.sonarIssues} open issue(s) on ${scoutExtras.sonar.projectKey}; proposed in PR, no fix invented.` : `SonarQube Scout unavailable: ${scoutExtras.sonar.reason}`));
+    }
+    await log(createLogEntry(runId, 'link_check', 'scout', scoutExtras.links.status, repositoryPath, mode, null,
+      `README link check: ${scoutExtras.counts.linksChecked} checked, ${scoutExtras.counts.brokenLinks} broken (404/410), ${scoutExtras.links.unknown?.length || 0} unknown. Broken links proposed in PR.`));
+    if (scoutResult.missing.length || scoutExtras.findings.length) {
+      await think('scout', `Interpret these findings and hand your reasoning to Triager. Missing commands: ${scoutResult.missing.join(', ') || 'none'}. SonarQube issues: ${scoutExtras.counts.sonarIssues}. Broken README links: ${scoutExtras.counts.brokenLinks}. Sonar/link findings are propose_in_pr only; never invent a fix.`,
+        { missing: scoutResult.missing, readmeCommands: scoutResult.readmeCommands, scriptKeys: scoutResult.scriptKeys, sonarIssues: scoutExtras.sonar.issues, brokenLinks: scoutExtras.links.broken });
     }
   } catch (err) {
     const scoutEndTime = Date.now();
@@ -340,10 +351,11 @@ export async function runPipeline(repositoryPath, options = {}) {
       triageResult,
       fixResult,
       verifierResult,
-      timeline
+      timeline,
+      scoutExtras
     };
     const reporterThought = await think('reporter', 'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful.',
-      { status: verifierResult.status, mode, triageSummary: triageResult.summary, fixSummary: fixResult.summary, missing: scoutResult.missing });
+      { status: verifierResult.status, mode, triageSummary: triageResult.summary, fixSummary: fixResult.summary, missing: scoutResult.missing, sonarIssues: scoutExtras?.counts.sonarIssues || 0, brokenLinks: scoutExtras?.counts.brokenLinks || 0 });
     reportResult = await generateReport(safeRepositoryPath, false, precomputed, mode);
     reportResult.aiSummary = validSpokenSummary(reporterThought?.summary);
     const reporterEndTime = Date.now();
@@ -393,7 +405,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     missingCommands: scoutResult.missing || [],
     summary: {
       safeAutoFix: triageResult.summary.safeAutoFix || 0,
-      proposeInPr: triageResult.summary.proposeInPr || 0,
+      proposeInPr: (triageResult.summary.proposeInPr || 0) + (scoutExtras?.findings.length || 0),
       extremeHumanApproval: triageResult.summary.extremeHumanApproval || 0,
       needsHuman: triageResult.summary.extremeHumanApproval || 0,
       plannedChanges: fixResult.summary.planned || 0,
@@ -422,7 +434,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   
   let pullRequest = null;
   if (createPr && prContext?.ok) {
-    const needsReportFile = (triageResult.summary.proposeInPr || 0) > 0 || (triageResult.summary.extremeHumanApproval || 0) > 0;
+    const needsReportFile = (triageResult.summary.proposeInPr || 0) > 0 || (triageResult.summary.extremeHumanApproval || 0) > 0 || (scoutExtras?.findings.length || 0) > 0;
     let reportFile = null;
     if (needsReportFile) {
       reportFile = 'nightshift-report.md';
@@ -433,14 +445,21 @@ export async function runPipeline(repositoryPath, options = {}) {
     pullRequest = await finalizePullRequest(prContext, {
       runId, ghCommand,
       title: `Night Shift: README maintenance (${status})`,
-      body: buildPrBody({ runId, status, summary: fullResult.summary, markdown: finalMarkdown, tasks: triageResult.tasks }),
+      body: buildPrBody({ runId, status, summary: fullResult.summary, markdown: finalMarkdown, tasks: [...triageResult.tasks, ...(scoutExtras?.findings || []).map((f) => ({ command: f.title, decision: 'propose_in_pr', suggestion: `${f.detail}. ${f.suggestion}` }))] }),
       files
     });
     await log(createLogEntry(runId, 'pull_request', 'reporter', pullRequest.status, repositoryPath, mode, null,
       pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}` : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}`));
+    finalMarkdown = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, pullRequest.prUrl || `${pullRequest.status} on branch ${pullRequest.branch}`);
     finalMarkdown += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
+    if (reportFile) {
+      // Morning report on disk now carries the real PR link (the committed
+      // copy had the placeholder; next PR update carries the link too).
+      try { await fs.writeFile(safeJoinInside(prContext.root, reportFile), finalMarkdown, 'utf8'); } catch { /* report file update is best-effort */ }
+    }
   }
 
+  finalMarkdown = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, 'not created in this run');
   const finalObject = {
     agent: 'nightshift',
     status,
@@ -465,12 +484,16 @@ export async function runPipeline(repositoryPath, options = {}) {
     summary: {
       missingCommands: scoutResult.missing || [],
       safeAutoFix: triageResult.summary.safeAutoFix || 0,
-      proposeInPr: triageResult.summary.proposeInPr || 0,
+      proposeInPr: (triageResult.summary.proposeInPr || 0) + (scoutExtras?.findings.length || 0),
       extremeHumanApproval: triageResult.summary.extremeHumanApproval || 0,
       needsHuman: triageResult.summary.extremeHumanApproval || 0,
       plannedChanges: fixResult.summary.planned || 0,
-      appliedChanges: fixResult.summary.applied || 0
+      appliedChanges: fixResult.summary.applied || 0,
+      sonarIssues: scoutExtras?.counts.sonarIssues || 0,
+      brokenLinks: scoutExtras?.counts.brokenLinks || 0,
+      linksChecked: scoutExtras?.counts.linksChecked || 0
     },
+    scoutExtras,
     reportPath,
     pullRequest,
     logError,

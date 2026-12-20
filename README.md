@@ -9,11 +9,11 @@ Built with **Tirion** for the WeMakeDevs **Night Shift** hackathon. Agents run o
 ## How it solves, not just checks
 
 1. **Heartbeat** checks the repo and `origin` every minute and pulses the **Marigold Router**, which dispatches work to the agents one task at a time.
-2. **Scout** reads `README.md` + `package.json`, finds missing commands, and its Ollama thought interprets the findings for Triager.
+2. **Scout** reads `README.md` + `package.json`, finds missing commands, checks up to 20 README links (broken = HTTP 404/410 only; network errors and bot walls are unknown, never counted broken), and — when `SONAR_TOKEN` is set — fetches open SonarQube Cloud issues. Its Ollama thought interprets all findings for Triager. SonarQube and broken-link findings are always `propose_in_pr`: Marigold never invents a code fix or a replacement URL.
 3. **Triager** AI classifies each task with reasoning, building on Scout's thought: `safe_auto_fix` (one clear typo, e.g. a `tests` typo when `test` exists), `propose_in_pr` (unknown command, e.g. `demo` — proposed in a PR, no approval gate), or `extreme_human_approval` (risky/destructive only, e.g. `deploy`).
 4. **Fixer** AI proposes the exact fix plan from Scout+Triager thoughts, then solves safe tasks **one by one, back-to-back**. In apply-safe/PR mode it edits only the README typo to the existing script.
 5. **Verifier** rechecks the repo after every task (deterministic status is truth) and its AI thought reviews the outcome.
-6. **Reporter** AI writes the morning/spoken summary from all previous thoughts; the report, JSONL logs (including every `ai_thought`), and checkpoint are saved.
+6. **Reporter** AI writes the morning/spoken summary from all previous thoughts. The **morning report** (`nightshift-report.md` in the PR, plus the dashboard Report section) lists the PR link, solved tasks, SonarQube/link findings, AI thoughts, and the spoken summary for the Play button; JSONL logs (including every `ai_thought`) and the checkpoint are saved.
 6. After the queue finishes, agents **rescan immediately**. When nothing safe remains, they **watch** `README.md`/`package.json` for the rest of the run and solve any new change immediately. A heartbeat log line only proves the process is alive; it never delays solving.
 7. Progress is checkpointed after **every task** in `runs/<runId>/checkpoint.json`, so stopping mid-job and resuming continues from the next unfinished task — completed tasks are never repeated.
 
@@ -26,6 +26,7 @@ Real proof on this repo: Scout found a `build` command in the README while the r
 - `npm run dashboard:build`
 - **Ollama** for the AI brain: `ollama pull qwen2.5:3b`, then keep `ollama serve` running (the Ollama app does this automatically). If `ollama` is not on PATH on Windows, use `%LOCALAPPDATA%\Programs\Ollama\ollama.exe`. Model/host/timeout are configurable: `MARIGOLD_OLLAMA_MODEL`, `OLLAMA_HOST` (default `http://127.0.0.1:11434`), `MARIGOLD_AI_TIMEOUT_MS` (default 20000).
 - AI is **on by default**: each run health-checks Ollama once (`GET /api/tags`). `--ai ollama` forces the intent, `--no-ai` or `MARIGOLD_AI=off` disables. If Ollama is unreachable or the model is not pulled, the run logs `ai_unavailable` and the deterministic safety pipeline completes the work — no AI thought is claimed. Heartbeat never calls AI (only new tasks and the final report), so a 6-hour run stays light.
+- **SonarQube Scout (optional)**: set `SONAR_TOKEN` (SonarQube Cloud user token) to fetch open issues; `SONAR_PROJECT_KEY` defaults to `RajMahajan-Dev_Boring-Worker`. Without a token the check logs `sonar_skipped` and the run continues — it never fails the pipeline. `MARIGOLD_SCOUT_EXTRAS=off` disables Sonar + link checks.
 - GitHub CLI (`gh`) for automatic PR creation: `gh auth login`, verify with `gh auth status`. Without `gh`, the PR branch is pushed and the exact `gh pr create` command is printed.
 
 ## Run commands (all verified)
@@ -79,7 +80,7 @@ Current capability is README npm-command drift. The same queue-solve-verify patt
 - **Release checklist** — before a release, verify every documented build/test/start command still exists; risky commands like `publish`/`deploy` are always human-gated.
 - **Internal tools** — small team repos where nobody owns README upkeep; safe typos get fixed on a branch, unknown commands arrive as a PR proposal with a spoken summary.
 
-Future work (not claimed as built): broken-link checks and stale dependency notes.
+Future work (not claimed as built): stale dependency notes.
 
 ## Safety
 
@@ -88,7 +89,8 @@ Future work (not claimed as built): broken-link checks and stale dependency note
 - `package.json` is never edited and no script is ever invented. Unknown commands (`demo`, `docs`, …) are proposed in the PR report for the maintainer to resolve before merging.
 - Human approval is only for extreme risky commands (`deploy`, `publish`, `release`, `migrate`, `seed`, `reset`, `delete`, `clean`, `drop`, production, …), which are never auto-fixed or run.
 - In PR mode agents commit only on a `nightshift/<runId>` branch, push that branch, and open a PR with `gh` when available (otherwise they prepare the branch and print the exact command). Agents never push to main and never merge — the maintainer review is the gate.
-- Logs never contain secrets, tokens, `.env` contents, or full file contents.
+- Logs never contain secrets, tokens, `.env` contents, or full file contents. `SONAR_TOKEN` is used only as the SonarQube API credential and is never logged.
+- SonarQube issues and broken README links are read-only findings proposed in the PR report; no code fix or replacement link is invented.
 - **AI safety rails are code-enforced and cannot be overridden by the model**: risky commands are always `extreme_human_approval` even if AI says safe; unknown commands can never be upgraded to a safe fix; if AI disagrees with deterministic triage on safe vs unknown, the safer PR proposal wins; AI cannot invent scripts or commands to run; Verifier's deterministic status is truth and AI only reviews it.
 
 ## Pull-the-plug test (demo)

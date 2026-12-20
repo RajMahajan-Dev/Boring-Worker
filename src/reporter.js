@@ -4,6 +4,7 @@ import { triageScoutResult } from './triager.js';
 import { fixRepository } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { resolveRepositoryPath } from './safe-path.js';
+import { formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 
 
 function formatList(items) {
@@ -49,7 +50,7 @@ function generateNextAction(verifierStatus, triageResult, fixResult, repositoryP
   return 'Fix the reported error, then run Reporter again.';
 }
 
-function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierResult, mode = 'dry-run', timeline = null) {
+function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierResult, mode = 'dry-run', timeline = null, scoutExtras = null) {
   const status = verifierResult.status;
   const headline = generateHeadline(status, triageResult, fixResult);
   const nextAction = generateNextAction(status, triageResult, fixResult, repoPath);
@@ -60,6 +61,12 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
   md += `Mode: ${mode}\n`;
   md += `Applied changes: ${fixResult.summary.applied}\n\n`;
   md += `## Headline\n${headline}\n\n`;
+  md += `## Morning report\n`;
+  md += `- Pull request: ${PR_URL_PLACEHOLDER}\n`;
+  const solvedChanges = (fixResult.changes || []).filter((c) => c.applied);
+  md += `- Solved: ${solvedChanges.length ? solvedChanges.map((c) => `${c.from} -> ${c.to}`).join(', ') : 'none applied yet'}\n`;
+  if (scoutExtras) md += `- SonarQube open issues: ${scoutExtras.counts?.sonarIssues ?? scoutExtras.sonar?.issues?.length ?? 0}; broken README links: ${scoutExtras.counts?.brokenLinks ?? scoutExtras.links?.broken?.length ?? 0} (both proposed in PR, no fix invented)\n`;
+  md += `\n`;
   
   md += `## What Scout found\n`;
   md += `- README commands: ${formatList(scoutResult.readmeCommands)}\n`;
@@ -115,6 +122,7 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
     md += `\n`;
   }
   
+  if (scoutExtras) md += formatScoutExtras(scoutExtras) + `\n`;
   md += `## Next action\n${nextAction}\n\n`;
   
   md += `## Safety\n`;
@@ -227,7 +235,7 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
     }
   }
   
-  const markdown = buildMarkdown(repositoryPath, scoutResult, triageResult, fixResult, verifierResult, mode, timeline);
+  const markdown = buildMarkdown(repositoryPath, scoutResult, triageResult, fixResult, verifierResult, mode, timeline, precomputed?.scoutExtras || null);
   
   const summary = {
     missingCommands: scoutResult.missing || [],
@@ -236,7 +244,9 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
     extremeHumanApproval: triageResult.summary.extremeHumanApproval || 0,
     needsHuman: triageResult.summary.extremeHumanApproval || 0,
     plannedChanges: fixResult.summary.planned || 0,
-    appliedChanges: fixResult.summary.applied || 0
+    appliedChanges: fixResult.summary.applied || 0,
+    sonarIssues: precomputed?.scoutExtras?.counts?.sonarIssues || 0,
+    brokenLinks: precomputed?.scoutExtras?.counts?.brokenLinks || 0
   };
   
   const result = {

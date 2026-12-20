@@ -249,6 +249,8 @@ export function deriveInsights(events = [], continuousState = null, result = nul
     tasksSolved: continuousState?.counts?.solved ?? result?.counts?.solved ?? solved,
     aiThoughts: continuousState?.aiThoughts?.length ?? result?.aiThoughts?.length ?? events.filter((e) => e.event === 'ai_thought').length,
     prStatus: continuousState?.pullRequest?.status || result?.pullRequest?.status || (result?.status === 'pr_ready' ? 'ready to propose' : '—'),
+    sonarIssues: continuousState?.scoutExtras?.counts?.sonarIssues ?? result?.scoutExtras?.counts?.sonarIssues ?? result?.summary?.sonarIssues ?? null,
+    brokenLinks: continuousState?.scoutExtras?.counts?.brokenLinks ?? result?.scoutExtras?.counts?.brokenLinks ?? result?.summary?.brokenLinks ?? null,
     uptimeMs
   };
 }

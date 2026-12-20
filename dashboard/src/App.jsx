@@ -136,6 +136,8 @@ function InsightsChart({ insights }) {
         <div><span>Tasks solved</span><strong>{insights.tasksSolved}</strong></div>
         <div><span>AI thoughts</span><strong>{insights.aiThoughts}</strong></div>
         <div><span>PR status</span><strong>{insights.prStatus}</strong></div>
+        <div><span>SonarQube issues</span><strong>{insights.sonarIssues ?? '—'}</strong></div>
+        <div><span>Broken links</span><strong>{insights.brokenLinks ?? '—'}</strong></div>
         <div><span>Uptime</span><strong>{fmtUptime(insights.uptimeMs)}</strong></div>
       </div>
     </div>
@@ -162,6 +164,9 @@ function humanLine(e) {
     case 'task_proposed': return { who: 'reporter', text: `Reporter proposed${cmd} in a PR` }
     case 'task_blocked': return { who: 'triager', text: `Triager stopped risky${cmd}, needs you` }
     case 'pull_request': return { who: 'reporter', text: e.status === 'pr_updated' ? 'Reporter updated the PR' : e.status === 'pr_created' ? 'Reporter created the PR' : 'Reporter prepared the PR branch' }
+    case 'sonar_skipped': return { who: 'scout', text: 'Scout: SonarQube skipped, no token set' }
+    case 'sonar_issues': return { who: 'scout', text: `Scout: ${short(e.summary)}` }
+    case 'link_check': return { who: 'scout', text: `Scout: ${short(e.summary)}` }
     case 'paused': return { who: 'router', text: 'Router: paused from dashboard' }
     case 'resumed': return { who: 'router', text: 'Router: resumed' }
     case 'run_started': return { who: 'router', text: 'Marigold started the night shift' }
@@ -490,6 +495,12 @@ export default function App() {
               <div className="report-compact">
                 {pipelineResult.legacyRun && <p className="legacy-note">Legacy run from before PR policy — shown as PR ready. Run Night Shift again for a fresh result.</p>}
                 {pipelineResult.spokenSummary && <div className="spoken-summary">{pipelineResult.spokenSummary}</div>}
+                <div className="meta-chips" style={{ marginBottom: '.7rem' }}>
+                  <span>PR {pipelineResult.pullRequest?.prUrl ? <a href={pipelineResult.pullRequest.prUrl} target="_blank" rel="noreferrer"><strong>open pull request</strong></a> : <strong>{pipelineResult.pullRequest?.status || '—'}</strong>}</span>
+                  <span>Solved <strong>{pipelineResult.counts?.solved ?? pipelineResult.summary?.appliedChanges ?? 0}</strong></span>
+                  <span>SonarQube <strong>{pipelineResult.scoutExtras?.counts?.sonarIssues ?? pipelineResult.summary?.sonarIssues ?? '—'}</strong></span>
+                  <span>Broken links <strong>{pipelineResult.scoutExtras?.counts?.brokenLinks ?? pipelineResult.summary?.brokenLinks ?? '—'}</strong></span>
+                </div>
                 <div className="audio-controls">
                   <button className="btn btn-primary" onClick={playAudio} disabled={audioPlaying || !pipelineResult.spokenSummary}>{audioPlaying ? 'Playing...' : 'Play Audio'}</button>
                   <button className="btn btn-secondary" onClick={stopAudio} disabled={!audioPlaying}>Stop</button>
