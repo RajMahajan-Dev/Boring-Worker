@@ -3,6 +3,9 @@ import { workflowRunRecord, nowIso } from '@future-agi/omega-core';
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
+const safeRunId = (id) => String(id || '').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 100);
+const resolveDir = (dir, fallback) => { const v = typeof dir === 'string' && dir && !dir.includes('\0') ? dir : fallback; return safeJoinInside(process.cwd(), v) || safeJoinInside(path.parse(path.resolve(v)).root, path.resolve(v)); };
 
 /**
  * Night Shift Omega Workflow
@@ -98,18 +101,21 @@ const reporterTool = defineTool({
 });
 
 async function saveCheckpoint(runId, results, checkpointDir = '.omega/checkpoints') {
+  checkpointDir = resolveDir(checkpointDir, '.omega/checkpoints');
   await fs.mkdir(checkpointDir, { recursive: true });
   const record = {
     runId,
     results,
     timestamp: nowIso()
   };
-  await fs.writeFile(path.join(checkpointDir, `run-${runId}.json`), JSON.stringify(record, null, 2));
+  await fs.writeFile(safeJoinInside(checkpointDir, `run-${safeRunId(runId)}.json`), JSON.stringify(record, null, 2));
 }
 
 async function loadCheckpoint(runId, checkpointDir = '.omega/checkpoints') {
   try {
-    const content = await fs.readFile(path.join(checkpointDir, `run-${runId}.json`), 'utf-8');
+    const safeCheckpoint = safeJoinInside(resolveDir(checkpointDir, '.omega/checkpoints'), `run-${safeRunId(runId)}.json`);
+    if (!safeCheckpoint) return null;
+    const content = await fs.readFile(safeCheckpoint, 'utf-8');
     return JSON.parse(content);
   } catch {
     return null;
@@ -117,11 +123,15 @@ async function loadCheckpoint(runId, checkpointDir = '.omega/checkpoints') {
 }
 
 export async function runNightShift(options = {}) {
-  const { repositoryPath = '.', runId, dryRun = true, createPr = false, checkpointDir = '.omega/checkpoints', logDir = 'runs' } = options;
-  const runIdValue = runId || `nightshift-${Date.now()}`;
-  
+  const { dryRun = true, createPr = false } = options;
+  const repositoryPath = resolveRepositoryPath(options.repositoryPath || '.');
+  if (!repositoryPath) throw new Error('Invalid repositoryPath: must be an existing directory.');
+  const checkpointDir = resolveDir(options.checkpointDir, '.omega/checkpoints');
+  const logDir = resolveDir(options.logDir, 'runs');
+  const runIdValue = safeRunId(options.runId) || `nightshift-${Date.now()}`;
+
   await fs.mkdir(checkpointDir, { recursive: true });
-  await fs.mkdir(path.join(logDir, runIdValue), { recursive: true });
+  await fs.mkdir(safeJoinInside(logDir, runIdValue), { recursive: true });
 
   let ollamaError = null;
   let provider = null;
@@ -154,7 +164,7 @@ export async function runNightShift(options = {}) {
   const completedSteps = Object.keys(results);
 
   if (completedSteps.length > 0) {
-    console.log(`[${runIdValue}] Resuming workflow. Completed: ${completedSteps.join(', ')}`);
+    console.log(`[${runIdValue}] Resuming workflow. Completed: ${redactForLog(completedSteps.join(', '))}`);
   } else {
     console.log(`[${runIdValue}] Starting Omega workflow: scout -> triager -> fixer -> verifier -> reporter (dryRun: ${dryRun})`);
   }
@@ -184,16 +194,18 @@ export async function runNightShift(options = {}) {
   };
 
   await saveCheckpoint(runIdValue, pipelineResult, checkpointDir);
-  await fs.writeFile(path.join(logDir, runIdValue, 'result.json'), JSON.stringify(finalResult, null, 2));
+  await fs.writeFile(safeJoinInside(logDir, runIdValue, 'result.json'), JSON.stringify(finalResult, null, 2));
   
   const jsonlLine = JSON.stringify({ timestamp: nowIso(), runId: runIdValue, status: 'completed', summary: pipelineResult?.summary || {} }) + '\n';
-  await fs.appendFile(path.join(logDir, 'runs.jsonl'), jsonlLine);
+  await fs.appendFile(safeJoinInside(logDir, 'runs.jsonl'), jsonlLine);
 
   return finalResult;
 }
 
 export async function resumeNightShift(runId, options = {}) {
-  const { repositoryPath = '.', checkpointDir = '.omega/checkpoints', logDir = 'runs' } = options;
+  const repositoryPath = resolveRepositoryPath(options.repositoryPath || '.');
+  const checkpointDir = resolveDir(options.checkpointDir, '.omega/checkpoints');
+  const logDir = resolveDir(options.logDir, 'runs');
   
   const record = await loadCheckpoint(runId, checkpointDir);
   

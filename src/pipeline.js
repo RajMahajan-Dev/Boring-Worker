@@ -4,29 +4,24 @@ import { fixRepository } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { generateReport } from './reporter.js';
 import fs from 'node:fs/promises';
-import { statSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
+import { resolveRepositoryPath, safeJoinInside, resolveFileInsideRoot } from './safe-path.js';
 
-function isValidRepositoryPath(repoPath) {
-  if (!repoPath) return false;
-  const resolved = path.resolve(repoPath);
-  try {
-    const stat = statSync(resolved);
-    return stat.isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 function generateRunId() {
   return crypto.randomBytes(12).toString('hex');
 }
 
+function resolveLogDir(logDir = 'logs') {
+  const value = typeof logDir === 'string' && logDir && !logDir.includes('\0') ? logDir : 'logs';
+  return safeJoinInside(process.cwd(), value)
+    || safeJoinInside(path.parse(path.resolve(value)).root, path.resolve(value));
+}
 function getLogFilePath(logDir = 'logs') {
   const date = new Date().toISOString().split('T')[0];
-  return path.join(logDir, `nightshift-${date}.jsonl`);
+  return safeJoinInside(resolveLogDir(logDir), `nightshift-${date}.jsonl`);
 }
 
 async function writeLogEntry(logEntry, logFilePath) {
@@ -97,10 +92,9 @@ function generateSpokenSummary(result) {
 
 function validateOutPath(outPath) {
   if (!outPath) return null;
-  if (path.isAbsolute(outPath)) throw new Error('Absolute --out paths are not allowed.');
-  const resolved = path.resolve(outPath);
-  const currentRoot = path.resolve('.');
-  if (!resolved.startsWith(currentRoot) || resolved === currentRoot) {
+  if (typeof outPath !== 'string' || outPath.includes('\0') || path.isAbsolute(outPath)) throw new Error('Absolute --out paths are not allowed.');
+  const resolved = resolveFileInsideRoot(process.cwd(), outPath);
+  if (!resolved || resolved === path.resolve('.')) {
     throw new Error('--out path must resolve inside the project folder.');
   }
   if (!outPath.endsWith('.md')) {
@@ -117,8 +111,9 @@ export async function runPipeline(repositoryPath, options = {}) {
   const startedAt = new Date().toISOString();
   const startTime = Date.now();
   
-  if (!isValidRepositoryPath(repositoryPath)) {
-    throw new Error('Invalid repositoryPath: must be an existing directory within the project root.');
+  const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
+  if (!safeRepositoryPath) {
+    throw new Error('Invalid repositoryPath: must be an existing directory.');
   }
   
   const timeline = [];
@@ -144,7 +139,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   const startEntry = createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.');
   await log(startEntry);
   if (createPr) {
-    prContext = await preparePrBranch(repositoryPath, runId);
+    prContext = await preparePrBranch(safeRepositoryPath, runId);
     await log(createLogEntry(runId, 'pr_branch', 'fixer', prContext.ok ? 'prepared' : 'failed', repositoryPath, mode, null,
       prContext.ok ? `PR branch ${prContext.branch} prepared. Agents never push to main.` : `PR branch failed: ${prContext.error}`));
     if (!prContext.ok) return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, prContext.error, runId, logFilePath);
@@ -156,7 +151,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   let scoutResult;
   await log(createLogEntry(runId, 'agent_started', 'scout', 'started', repositoryPath, mode, null, 'Scout started.'));
   try {
-    scoutResult = await scoutRepository(repositoryPath);
+    scoutResult = await scoutRepository(safeRepositoryPath);
     const scoutEndTime = Date.now();
     const scoutMissingCount = scoutResult.missing.length;
     const missingStr = scoutMissingCount === 1 ? `Found 1 missing README command: ${scoutResult.missing[0]}.` : scoutMissingCount === 0 ? 'No missing README commands found.' : `Found ${scoutMissingCount} missing README commands: ${scoutResult.missing.join(', ')}.`;
@@ -227,7 +222,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   let fixResult;
   await log(createLogEntry(runId, 'agent_started', 'fixer', 'started', repositoryPath, mode, null, 'Fixer started.'));
   try {
-    fixResult = await fixRepository(repositoryPath, applySafe);
+    fixResult = await fixRepository(safeRepositoryPath, applySafe);
     const fixEndTime = Date.now();
     const actionDesc = applySafe ? (fixResult.summary.applied > 0 ? 'Applied' : 'No changes applied') : 'Dry-run';
     const fixSummary = `${actionDesc} planned ${fixResult.summary.planned} changes, applied ${fixResult.summary.applied}, skipped ${fixResult.summary.skipped}.`;
@@ -262,7 +257,7 @@ export async function runPipeline(repositoryPath, options = {}) {
   let verifierResult;
   await log(createLogEntry(runId, 'agent_started', 'verifier', 'started', repositoryPath, mode, null, 'Verifier started.'));
   try {
-    verifierResult = await verifyRepository(repositoryPath, runTests);
+    verifierResult = await verifyRepository(safeRepositoryPath, runTests);
     const verifierEndTime = Date.now();
     let verifierSummary = '';
     if (verifierResult.status === 'passed') verifierSummary = 'Repository is clean and verified.';
@@ -307,7 +302,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       verifierResult,
       timeline
     };
-    reportResult = await generateReport(repositoryPath, false, precomputed, mode);
+    reportResult = await generateReport(safeRepositoryPath, false, precomputed, mode);
     const reporterEndTime = Date.now();
     timeline.push({
       agent: 'reporter',
@@ -388,9 +383,9 @@ export async function runPipeline(repositoryPath, options = {}) {
     let reportFile = null;
     if (needsReportFile) {
       reportFile = 'nightshift-report.md';
-      await fs.writeFile(path.join(prContext.root, reportFile), finalMarkdown, 'utf8');
+      await fs.writeFile(safeJoinInside(prContext.root, reportFile), finalMarkdown, 'utf8');
     }
-    const relReadme = path.relative(prContext.root, path.resolve(repositoryPath, 'README.md'));
+    const relReadme = path.relative(prContext.root, safeJoinInside(safeRepositoryPath, 'README.md'));
     const files = [...new Set([relReadme, reportFile].filter(Boolean))];
     pullRequest = await finalizePullRequest(prContext, {
       runId, ghCommand,
@@ -437,8 +432,9 @@ export async function runPipeline(repositoryPath, options = {}) {
     markdown: finalMarkdown
   };
   try {
-    await fs.mkdir(logDir, { recursive: true });
-    await fs.writeFile(path.join(logDir, 'latest-result.json'), JSON.stringify(finalObject, null, 2), 'utf8');
+    const safeLogDir = resolveLogDir(logDir);
+    await fs.mkdir(safeLogDir, { recursive: true });
+    await fs.writeFile(safeJoinInside(safeLogDir, 'latest-result.json'), JSON.stringify(finalObject, null, 2), 'utf8');
   } catch { /* dashboard falls back to logs */ }
   await decision('verifier', status === 'blocked' ? 'human' : 'reporter', status === 'blocked' ? 'rerouted' : 'accepted', status === 'blocked' ? 'Extreme case rerouted to Human Gate.' : 'Verifier result accepted by Reporter.');
   return finalObject;

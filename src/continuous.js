@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { watch, statSync } from 'node:fs';
+import { watch } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { scoutRepository } from './agent.js';
@@ -7,13 +7,21 @@ import { triageScoutResult } from './triager.js';
 import { fixSingleTask } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
+import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function validRepo(p) {
-  if (!p) return false;
-  try { return statSync(path.resolve(p)).isDirectory(); } catch { return false; }
+  return resolveRepositoryPath(p);
+}
+function safeRunId(runId) {
+  return String(runId || '').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 100) || `continuous-${Date.now()}`;
+}
+function resolveDirOption(dir, fallback) {
+  const value = typeof dir === 'string' && dir && !dir.includes('\0') ? dir : fallback;
+  return safeJoinInside(process.cwd(), value)
+    || safeJoinInside(path.parse(path.resolve(value)).root, path.resolve(value));
 }
 
 export function continuousCounts(state) {
@@ -75,9 +83,10 @@ class ContinuousRun {
   constructor(options, state) {
     this.options = options;
     this.state = state;
-    this.runsDir = options.runsDir || 'runs';
-    this.logsDir = options.logsDir || 'logs';
-    this.runDir = path.join(this.runsDir, state.runId);
+    this.runsDir = resolveDirOption(options.runsDir, 'runs');
+    this.logsDir = resolveDirOption(options.logsDir, 'logs');
+    state.runId = safeRunId(state.runId);
+    this.runDir = safeJoinInside(this.runsDir, state.runId);
     this.heartbeatMs = options.heartbeatMs ?? 60000;
     this.debounceMs = options.debounceMs ?? 250;
     this.tasksThisSession = 0;
@@ -103,23 +112,23 @@ class ContinuousRun {
     const line = JSON.stringify(entry) + '\n';
     await fs.mkdir(this.runDir, { recursive: true });
     await fs.mkdir(this.logsDir, { recursive: true });
-    await fs.appendFile(path.join(this.runDir, 'events.jsonl'), line, 'utf8');
+    await fs.appendFile(safeJoinInside(this.runDir, 'events.jsonl'), line, 'utf8');
     const date = entry.timestamp.split('T')[0];
-    await fs.appendFile(path.join(this.logsDir, `nightshift-${date}.jsonl`), line, 'utf8');
+    await fs.appendFile(safeJoinInside(this.logsDir, `nightshift-${date}.jsonl`), line, 'utf8');
     await this.checkpoint();
     if (typeof this.options.onEvent === 'function') {
       try { this.options.onEvent(entry); } catch { /* listener errors never stop solving */ }
     }
-    if (!this.options.quiet) console.log(`[continuous ${this.state.runId}] ${event}${entry.summary ? ' - ' + entry.summary : ''}`);
+    if (!this.options.quiet) console.log(`[continuous ${safeRunId(this.state.runId)}] ${redactForLog(event)}${entry.summary ? ' - ' + redactForLog(entry.summary) : ''}`);
     return entry;
   }
 
   async checkpoint() {
     await fs.mkdir(this.runDir, { recursive: true });
     this.state.counts = continuousCounts(this.state);
-    await fs.writeFile(path.join(this.runDir, 'checkpoint.json'), JSON.stringify(this.state, null, 2), 'utf8');
+    await fs.writeFile(safeJoinInside(this.runDir, 'checkpoint.json'), JSON.stringify(this.state, null, 2), 'utf8');
     await fs.mkdir(this.logsDir, { recursive: true });
-    await fs.writeFile(path.join(this.logsDir, 'continuous-state.json'), JSON.stringify(this.state, null, 2), 'utf8');
+    await fs.writeFile(safeJoinInside(this.logsDir, 'continuous-state.json'), JSON.stringify(this.state, null, 2), 'utf8');
   }
 
   processedKey(task) { return `${task.command}:${task.decision}`; }
@@ -194,7 +203,7 @@ class ContinuousRun {
     const hashes = {};
     for (const name of ['README.md', 'package.json']) {
       try {
-        const content = await fs.readFile(path.join(this.state.repositoryPath, name));
+        const content = await fs.readFile(safeJoinInside(this.state.repositoryPath, name));
         hashes[name] = crypto.createHash('sha256').update(content).digest('hex');
       } catch { hashes[name] = null; }
     }
@@ -227,7 +236,9 @@ class ContinuousRun {
         }, this.heartbeatMs);
         for (const name of ['README.md', 'package.json']) {
           try {
-            const w = watch(path.join(this.state.repositoryPath, name), () => {
+            const watchedFile = safeJoinInside(this.state.repositoryPath, name);
+            if (!watchedFile) throw new Error('watch path escapes repository');
+            const w = watch(watchedFile, () => {
               setTimeout(async () => {
                 const hashes = await this.fileHashes();
                 if (hashes[name] !== baseline[name]) finish(name);
@@ -290,9 +301,9 @@ class ContinuousRun {
         let reportFile = null;
         if (c.proposed > 0 || c.blocked > 0) {
           reportFile = 'nightshift-report.md';
-          await fs.writeFile(path.join(this.state.prContext.root, reportFile), report, 'utf8');
+          await fs.writeFile(safeJoinInside(this.state.prContext.root, reportFile), report, 'utf8');
         }
-        const relReadme = path.relative(this.state.prContext.root, path.resolve(this.state.repositoryPath, 'README.md'));
+        const relReadme = path.relative(this.state.prContext.root, safeJoinInside(this.state.repositoryPath, 'README.md'));
         const tasks = [...(this.state.proposed || []), ...this.state.blocked];
         pullRequest = await finalizePullRequest(this.state.prContext, {
           runId: this.state.runId, ghCommand: this.options.ghCommand,
@@ -305,7 +316,7 @@ class ContinuousRun {
         await this.emit('pull_request', { agent: 'reporter', status: pullRequest.status, summary: pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}` : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}` });
       }
       await fs.mkdir(this.runDir, { recursive: true });
-      await fs.writeFile(path.join(this.runDir, 'report.md'), report, 'utf8');
+      await fs.writeFile(safeJoinInside(this.runDir, 'report.md'), report, 'utf8');
       const finalResult = {
         agent: 'nightshift-continuous', runId: this.state.runId, status,
         repositoryPath: this.state.repositoryPath, mode: this.state.mode,
@@ -313,8 +324,8 @@ class ContinuousRun {
         endTime: this.state.endTime, counts: c,
         completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked, pullRequest,
         queue: this.state.queue, spokenSummary, markdown: report,
-        logPath: path.join(this.runDir, 'events.jsonl'),
-        checkpointPath: path.join(this.runDir, 'checkpoint.json'),
+        logPath: safeJoinInside(this.runDir, 'events.jsonl'),
+        checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'),
         summary: {
           missingCommands: [...(this.state.proposed || []), ...this.state.blocked].map((t) => t.command),
           safeAutoFix: c.solved + c.planned, proposeInPr: c.proposed,
@@ -331,9 +342,9 @@ class ContinuousRun {
           verifier: { status }, reporter: { status }
         }
       };
-      await fs.writeFile(path.join(this.runDir, 'result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
+      await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
       await fs.mkdir(this.logsDir, { recursive: true });
-      await fs.writeFile(path.join(this.logsDir, 'latest-result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
+      await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
       await this.emit(status === 'interrupted' ? 'run_interrupted' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, proposed ${c.proposed}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
       await this.checkpoint();
       return finalResult;
@@ -347,9 +358,9 @@ class ContinuousRun {
 }
 
 export async function runContinuous(options = {}) {
-  const repositoryPath = options.repositoryPath || '.';
-  if (!validRepo(repositoryPath)) {
-    throw new Error(`Invalid repositoryPath: '${repositoryPath}' must be an existing directory (root '.' is allowed).`);
+  const repositoryPath = validRepo(options.repositoryPath || '.');
+  if (!repositoryPath) {
+    throw new Error(`Invalid repositoryPath: '${options.repositoryPath || '.'}' must be an existing directory (root '.' is allowed).`);
   }
   const durationMs = options.durationMs ?? ((options.hours ?? 6) * 3600 * 1000);
   if (!(durationMs >= 0)) throw new Error('Duration must be zero or more. Use --hours 6 for the 6-hour run.');
@@ -369,13 +380,16 @@ export async function runContinuous(options = {}) {
 }
 
 export async function resumeContinuous(runId, options = {}) {
-  const runsDir = options.runsDir || 'runs';
-  const checkpointPath = path.join(runsDir, runId, 'checkpoint.json');
+  const runsDir = resolveDirOption(options.runsDir, 'runs');
+  const checkpointPath = safeJoinInside(runsDir, safeRunId(runId), 'checkpoint.json');
+  if (!checkpointPath) throw new Error(`Invalid runId: ${runId}`);
   let state;
   try { state = JSON.parse(await fs.readFile(checkpointPath, 'utf8')); }
   catch { throw new Error(`No continuous checkpoint found for run ${runId} at ${checkpointPath}.`); }
   if (options.repositoryPath) state.repositoryPath = options.repositoryPath;
-  if (!validRepo(state.repositoryPath)) throw new Error(`Invalid repositoryPath: '${state.repositoryPath}' must be an existing directory.`);
+  const safeStateRepo = validRepo(state.repositoryPath);
+  if (!safeStateRepo) throw new Error(`Invalid repositoryPath: '${state.repositoryPath}' must be an existing directory.`);
+  state.repositoryPath = safeStateRepo;
   if (options.createPr !== undefined) state.createPr = Boolean(options.createPr);
   if (options.applySafe !== undefined || state.createPr) {
     state.applySafe = Boolean(state.createPr || options.applySafe);

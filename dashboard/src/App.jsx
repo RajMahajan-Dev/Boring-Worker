@@ -89,11 +89,16 @@ export default function App() {
   const [lastRefresh, setLastRefresh] = useState(null)
   const [selectedAgent, setSelectedAgent] = useState(null)
   const [theme, setTheme] = useState(() => {
-    try { return localStorage.getItem('boring-worker-theme') || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') } catch { return 'dark' }
+    try {
+      const storedTheme = localStorage.getItem('boring-worker-theme')
+      if (storedTheme === 'dark' || storedTheme === 'light') return storedTheme
+      return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+    } catch { return 'dark' }
   })
   useEffect(() => {
-    document.documentElement.dataset.theme = theme
-    try { localStorage.setItem('boring-worker-theme', theme) } catch { /* private mode */ }
+    const safeTheme = theme === 'light' ? 'light' : 'dark'
+    document.documentElement.dataset.theme = safeTheme
+    try { localStorage.setItem('boring-worker-theme', safeTheme) } catch { /* private mode */ }
   }, [theme])
   const runningRef = useRef(false)
 

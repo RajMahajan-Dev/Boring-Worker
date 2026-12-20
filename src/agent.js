@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
 /**
  * Scout Agent Definition for Future AGI Omega integration.
@@ -7,9 +8,11 @@ import path from 'node:path';
  */
 export async function logEvent(action, details, logFilePath = 'logs/event.log') {
   try {
-    await fs.mkdir(path.dirname(logFilePath), { recursive: true });
+    const safeLogPath = safeJoinInside(process.cwd(), logFilePath) || safeJoinInside(path.parse(path.resolve(logFilePath)).root, path.resolve(logFilePath));
+    if (!safeLogPath) return;
+    await fs.mkdir(path.dirname(safeLogPath), { recursive: true });
     const logEntry = JSON.stringify({ timestamp: new Date().toISOString(), action, details }) + '\n';
-    await fs.appendFile(logFilePath, logEntry, 'utf8');
+    await fs.appendFile(safeLogPath, logEntry, 'utf8');
   } catch (err) {
     // Non-blocking log failure handling
   }
@@ -39,8 +42,11 @@ export function extractCommands(content) {
 }
 
 export async function scoutRepository(dirPath = '.') {
-  const readmePath = path.join(dirPath, 'README.md');
-  const pkgPath = path.join(dirPath, 'package.json');
+  const repoRoot = resolveRepositoryPath(dirPath);
+  if (!repoRoot) throw new Error('Invalid repositoryPath: must be an existing directory.');
+  const readmePath = safeJoinInside(repoRoot, 'README.md');
+  const pkgPath = safeJoinInside(repoRoot, 'package.json');
+  if (!readmePath || !pkgPath) throw new Error('Invalid repositoryPath: file path escapes repository.');
 
   let readmeContent;
   let pkgContent;

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
 /**
  * Pull-request mode. Agents never push to main and never merge.
@@ -28,8 +29,11 @@ export function prBranchName(runId) {
 }
 
 async function gitRoot(repositoryPath) {
-  const res = await run('git', ['rev-parse', '--show-toplevel'], path.resolve(repositoryPath));
-  return res.ok && res.stdout ? res.stdout : null;
+  const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
+  if (!safeRepositoryPath) return null;
+  const res = await run('git', ['rev-parse', '--show-toplevel'], safeRepositoryPath);
+  if (!res.ok || !res.stdout) return null;
+  return resolveRepositoryPath(res.stdout.trim());
 }
 
 /** Create/checkout the nightshift branch. Returns context or a prepared-failure. */
@@ -91,9 +95,11 @@ export async function finalizePullRequest(context, options = {}) {
   const { root, branch, originalBranch } = context;
   const title = options.title || 'Night Shift: README maintenance proposal';
   const body = options.body || '';
-  const bodyDir = options.bodyDir || path.join(root, 'runs', String(options.runId || 'pr'));
+  const safeRoot = resolveRepositoryPath(root) || root;
+  const bodyDir = safeJoinInside(safeRoot, 'runs', String(options.runId || 'pr').replace(/[^a-zA-Z0-9._-]/g, '-'));
+  if (!bodyDir) return { status: 'failed', branch, error: 'PR body path escapes repository.' };
   await fs.mkdir(bodyDir, { recursive: true }).catch(() => {});
-  const bodyPath = path.join(bodyDir, 'pr-body.md');
+  const bodyPath = safeJoinInside(bodyDir, 'pr-body.md');
   await fs.writeFile(bodyPath, body, 'utf8').catch(() => {});
 
   const restore = async () => {
@@ -105,8 +111,8 @@ export async function finalizePullRequest(context, options = {}) {
   let commit = null;
   if (changed.length) {
     const files = (options.files && options.files.length)
-      ? options.files
-      : changed.map((line) => line.slice(3).trim()).filter((f) => !f.startsWith('runs/') && !f.startsWith('logs/'));
+      ? options.files.filter((f) => typeof f === 'string' && !path.isAbsolute(f) && safeJoinInside(safeRoot, f))
+      : changed.map((line) => line.slice(3).trim()).filter((f) => !f.startsWith('runs/') && !f.startsWith('logs/') && safeJoinInside(safeRoot, f));
     if (files.length) {
       await run('git', ['add', '--', ...files], root);
       const commitRes = await run('git', ['commit', '-m', title], root);

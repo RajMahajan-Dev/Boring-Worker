@@ -2,23 +2,15 @@ import { logEvent } from './agent.js';
 import { scoutRepository } from './agent.js';
 import { triageScoutResult } from './triager.js';
 import fs from 'node:fs/promises';
-import { statSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
-function isValidRepositoryPath(repoPath) {
-  if (!repoPath) return false;
-  const resolved = path.resolve(repoPath);
-  try {
-    const stat = statSync(resolved);
-    return stat.isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 async function runNpmTest(repoPath) {
-  const pkgPath = path.join(repoPath, 'package.json');
+  const safeRepoPath = resolveRepositoryPath(repoPath);
+  if (!safeRepoPath) return { status: 'not_available', exitCode: null, stdout: '', stderr: '' };
+  const pkgPath = safeJoinInside(safeRepoPath, 'package.json');
   let pkg;
   try {
     const pkgContent = await fs.readFile(pkgPath, 'utf8');
@@ -35,7 +27,7 @@ async function runNpmTest(repoPath) {
     // Hard-coded 'npm test' command string with shell: true and no arguments array
     // is safe from DEP0190 and required on Windows where npm is a batch/cmd wrapper.
     const child = spawn('npm test', {
-      cwd: repoPath,
+      cwd: safeRepoPath,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: true
     });
@@ -84,7 +76,8 @@ async function runNpmTest(repoPath) {
 }
 
 export async function verifyRepository(repositoryPath, runTests = false) {
-  if (!isValidRepositoryPath(repositoryPath)) {
+  const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
+  if (!safeRepositoryPath) {
     const result = {
       agent: 'verifier',
       status: 'failed',
@@ -107,7 +100,7 @@ export async function verifyRepository(repositoryPath, runTests = false) {
   
   let scoutResult;
   try {
-    scoutResult = await scoutRepository(repositoryPath);
+    scoutResult = await scoutRepository(safeRepositoryPath);
   } catch (err) {
     const result = {
       agent: 'verifier',
@@ -168,7 +161,7 @@ export async function verifyRepository(repositoryPath, runTests = false) {
   let testsResult = { status: 'not_run' };
   
   if (runTests) {
-    testsResult = await runNpmTest(repositoryPath);
+    testsResult = await runNpmTest(safeRepositoryPath);
     
     if (testsResult.status === 'failed') {
       const result = {

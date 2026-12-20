@@ -1,6 +1,8 @@
 import { runNightShift, resumeNightShift } from './omega-workflow.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
+const resolveDir = (dir, fallback) => { const v = typeof dir === 'string' && dir && !dir.includes('\0') ? dir : fallback; return safeJoinInside(process.cwd(), v) || safeJoinInside(path.parse(path.resolve(v)).root, path.resolve(v)); };
 
 /**
  * Night Shift Omega Launcher
@@ -9,13 +11,14 @@ import path from 'node:path';
 
 export async function launchNightShift(options) {
   const {
-    repositoryPath = '.',
     intervalMinutes = 15,
     durationHours = 6,
-    dryRun = true,
-    logDir = 'runs',
-    checkpointDir = '.omega/checkpoints'
+    dryRun = true
   } = options;
+  const repositoryPath = resolveRepositoryPath(options.repositoryPath || '.');
+  if (!repositoryPath) throw new Error('Invalid repositoryPath: must be an existing directory.');
+  const logDir = resolveDir(options.logDir, 'runs');
+  const checkpointDir = resolveDir(options.checkpointDir, '.omega/checkpoints');
 
   // Validate duration and interval
   if (intervalMinutes < 1) {
@@ -32,7 +35,7 @@ export async function launchNightShift(options) {
   await fs.mkdir(checkpointDir, { recursive: true });
 
   console.log(`[LAUNCHER] Starting Night Shift Omega Launcher`);
-  console.log(`[LAUNCHER] Repository: ${repositoryPath}`);
+  console.log(`[LAUNCHER] Repository: ${redactForLog(repositoryPath)}`);
   console.log(`[LAUNCHER] Interval: ${intervalMinutes} minutes`);
   console.log(`[LAUNCHER] Duration: ${durationHours} hours`);
   console.log(`[LAUNCHER] Dry-run: ${dryRun}`);
@@ -43,8 +46,8 @@ export async function launchNightShift(options) {
 
   // Create a summary log file for this launch session
   const launchId = `launch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const launchLogPath = path.join(logDir, `${launchId}.jsonl`);
-  const summaryPath = path.join(logDir, `${launchId}-summary.json`);
+  const launchLogPath = safeJoinInside(logDir, `${launchId}.jsonl`);
+  const summaryPath = safeJoinInside(logDir, `${launchId}-summary.json`);
 
   // Write launch start entry
   await writeLaunchLog(launchLogPath, {

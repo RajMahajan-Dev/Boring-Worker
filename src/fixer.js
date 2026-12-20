@@ -2,8 +2,8 @@ import { logEvent } from './agent.js';
 import { scoutRepository } from './agent.js';
 import { triageScoutResult, isRiskyCommand } from './triager.js';
 import fs from 'node:fs/promises';
-import { statSync } from 'node:fs';
 import path from 'node:path';
+import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
 
 function findReplacement(missingCmd, scriptKeys) {
@@ -22,23 +22,14 @@ function findReplacement(missingCmd, scriptKeys) {
   return null;
 }
 
-function isValidRepositoryPath(repoPath) {
-  if (!repoPath) return false;
-  const resolved = path.resolve(repoPath);
-  try {
-    const stat = statSync(resolved);
-    return stat.isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 function createChange(taskId, file, from, to, applied = false) {
   return { taskId, file, from, to, applied };
 }
 
 export async function fixRepository(repositoryPath, apply = false) {
-  if (!isValidRepositoryPath(repositoryPath)) {
+  const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
+  if (!safeRepositoryPath) {
     const result = {
       agent: 'fixer',
       status: 'failed',
@@ -55,7 +46,7 @@ export async function fixRepository(repositoryPath, apply = false) {
   
   let scoutResult;
   try {
-    scoutResult = await scoutRepository(repositoryPath);
+    scoutResult = await scoutRepository(safeRepositoryPath);
   } catch (err) {
     const result = {
       agent: 'fixer',
@@ -107,7 +98,7 @@ export async function fixRepository(repositoryPath, apply = false) {
   let planned = 0;
   let appliedCount = 0;
   
-  const readmePath = path.join(repositoryPath, 'README.md');
+  const readmePath = safeJoinInside(safeRepositoryPath, 'README.md');
   let readmeContent;
   try {
     readmeContent = await fs.readFile(readmePath, 'utf8');
@@ -242,7 +233,10 @@ export async function fixSingleTask(repositoryPath, task, scriptKeys, apply = fa
   }
   const replacement = findReplacement(task.command, scriptKeys || []);
   if (!replacement) return { status: 'skipped', change: null, reason: 'No clear matching script found in package.json.' };
-  const readmePath = path.join(repositoryPath, 'README.md');
+  const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
+  if (!safeRepositoryPath) return { status: 'skipped', change: null, reason: 'Invalid repositoryPath.' };
+  const readmePath = safeJoinInside(safeRepositoryPath, 'README.md');
+  if (!readmePath) return { status: 'skipped', change: null, reason: 'README path escapes repository.' };
   const content = await fs.readFile(readmePath, 'utf8');
   const from = `npm run ${task.command}`;
   const to = `npm run ${replacement}`;

@@ -1,21 +1,10 @@
 import { logEvent } from './agent.js';
-import { statSync } from 'node:fs';
 import { scoutRepository } from './agent.js';
 import { triageScoutResult } from './triager.js';
 import { fixRepository } from './fixer.js';
 import { verifyRepository } from './verifier.js';
-import { resolve } from 'node:path';
+import { resolveRepositoryPath } from './safe-path.js';
 
-function isValidRepositoryPath(repoPath) {
-  if (!repoPath) return false;
-  const resolved = resolve(repoPath);
-  try {
-    const stat = statSync(resolved);
-    return stat.isDirectory();
-  } catch {
-    return false;
-  }
-}
 
 function formatList(items) {
   return items.length > 0 ? items.join(', ') : 'none';
@@ -138,7 +127,8 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
 }
 
 export async function generateReport(repositoryPath, jsonOutput = false, precomputed = null, mode = 'dry-run') {
-  if (!isValidRepositoryPath(repositoryPath)) {
+  const safeRepositoryPath = resolveRepositoryPath(repositoryPath);
+  if (!safeRepositoryPath) {
     const errorResult = {
       agent: 'reporter',
       status: 'failed',
@@ -169,7 +159,7 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
     verifierResult = precomputed.verifierResult;
   } else {
     try {
-      scoutResult = await scoutRepository(repositoryPath);
+      scoutResult = await scoutRepository(safeRepositoryPath);
     } catch (err) {
       const errorResult = {
         agent: 'reporter',
@@ -202,7 +192,7 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
       return errorResult;
     }
     
-    fixResult = await fixRepository(repositoryPath, false);
+    fixResult = await fixRepository(safeRepositoryPath, false);
     
     if (fixResult.status === 'failed') {
       const errorResult = {
@@ -219,7 +209,7 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
       return errorResult;
     }
     
-    verifierResult = await verifyRepository(repositoryPath, false);
+    verifierResult = await verifyRepository(safeRepositoryPath, false);
     
     if (verifierResult.status === 'failed' && verifierResult.error) {
       const errorResult = {
