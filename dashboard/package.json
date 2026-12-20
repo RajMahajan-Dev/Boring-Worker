@@ -16,6 +16,7 @@
   "dependencies": {
     "@hugeicons/core-free-icons": "^4.5.0",
     "@hugeicons/react": "^1.1.11",
+    "gsap": "^3.15.1",
     "motion": "^12.43.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

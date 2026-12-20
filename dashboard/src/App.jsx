@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense, memo } from 'react'
 import { AgentRelay } from './components/AgentRelay'
 import { SignalOrb } from './components/SignalOrb'
 import { AgentGate } from './components/AgentGate'
@@ -6,8 +6,10 @@ import { AnimatedList } from './components/AnimatedList'
 import { StatusMark } from './components/StatusMark'
 import { ThoughtLine } from './components/ThoughtLine'
 import { SpotlightCard } from './components/SpotlightCard'
-import Iridescence from './components/Iridescence'
 import TiltedCard, { TiltedCardLayer } from './components/TiltedCard'
+import AnimatedThemeToggler from './components/AnimatedThemeToggler'
+const LiquidChrome = lazy(() => import('./components/LiquidChrome'))
+const AnimatedContent = lazy(() => import('./components/AnimatedContent'))
 import { REPOSITORIES, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary, filterLogs } from './runState.js'
 
 const AGENTS = [
@@ -23,16 +25,21 @@ const CONNECTORS = [
 ]
 const STATUS_LABELS = { idle: 'Idle', running: 'Running', passed: 'Passed', blocked: 'Blocked', fix_pending: 'Fix pending', failed: 'Failed', interrupted: 'Interrupted' }
 
-function Panel({ title, children, full = false, action = null, spotlight = '#58a6ff' }) {
-  return (
-    <section className={`panel${full ? ' panel-full' : ''}`}>
-      <SpotlightCard theme="dark" spotlightColor={spotlight} intensity={0.06} className="panel-spotlight">
-        <div className="panel-header"><h2>{title}</h2>{action}</div>
-        <div className="panel-content">{children}</div>
-      </SpotlightCard>
-    </section>
+const Panel = memo(function Panel({ title, children, full = false, action = null, spotlight = '#58a6ff', theme = 'dark' }) {
+  const inner = (
+    <SpotlightCard theme={theme} spotlightColor={spotlight} intensity={0.06} className="panel-spotlight">
+      <div className="panel-header"><h2>{title}</h2>{action}</div>
+      <div className="panel-content">{children}</div>
+    </SpotlightCard>
   )
-}
+  return (
+    <Suspense fallback={<section className={`panel${full ? ' panel-full' : ''}`}>{inner}</section>}>
+      <AnimatedContent className={`panel${full ? ' panel-full' : ''}`} distance={60} duration={0.8} ease="power3.out" blur={6} threshold={0.1} once>
+        {inner}
+      </AnimatedContent>
+    </Suspense>
+  )
+})
 
 export default function App() {
   const [repositoryPath, setRepositoryPath] = useState('.')
@@ -45,6 +52,14 @@ export default function App() {
   const [decisionPanel, setDecisionPanel] = useState(null)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const [lastRefresh, setLastRefresh] = useState(null)
+  const [selectedAgent, setSelectedAgent] = useState(null)
+  const [theme, setTheme] = useState(() => {
+    try { return localStorage.getItem('boring-worker-theme') || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') } catch { return 'dark' }
+  })
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try { localStorage.setItem('boring-worker-theme', theme) } catch { /* private mode */ }
+  }, [theme])
   const runningRef = useRef(false)
 
   const refresh = useCallback(async () => {
@@ -63,13 +78,19 @@ export default function App() {
         const latestEvents = latestId ? events.filter((e) => e.runId === latestId) : events.slice(-30)
         if (latestEvents.length) setLiveEvents(latestEvents)
         if (data.latestResult?.status === 'blocked' && data.latestResult.summary?.needsHuman > 0) {
-          setDecisionPanel((prev) => prev || { command: data.latestResult.summary.missingCommands?.[0] || 'demo', runId: data.latestResult.runId })
-        }
+          setDecisionPanel((prev) => (prev?.runId === data.latestResult.runId ? prev : { command: data.latestResult.summary.missingCommands?.[0] || 'demo', runId: data.latestResult.runId }))
+        } else if (data.latestResult) setDecisionPanel(null)
       }
     } catch { /* next refresh retries */ }
   }, [])
 
-  useEffect(() => { refresh(); const id = setInterval(refresh, 3000); return () => clearInterval(id) }, [refresh])
+  useEffect(() => {
+    refresh()
+    const id = setInterval(() => { if (document.visibilityState === 'visible') refresh() }, 3000)
+    const onVisible = () => { if (document.visibilityState === 'visible') refresh() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', onVisible) }
+  }, [refresh])
 
   const runPipeline = async () => {
     if (isRunning) return
@@ -124,15 +145,17 @@ export default function App() {
   const activeAgent = AGENTS.find((a) => agentStates[a.id].status === 'running')?.id || (status === 'idle' ? 'scout' : 'reporter')
   const signalOrbState = audioPlaying ? 'speaking' : isRunning || continuousState?.status === 'running' ? 'thinking' : 'idle'
   const filteredEvents = useMemo(() => filterLogs(liveEvents, filter), [liveEvents, filter])
-  const thoughtSteps = liveEvents.slice(-12).map((e) => `${e.agent || 'router'}: ${e.summary || e.event}`)
-  const logItems = filteredEvents.slice().reverse().map((event, i) => ({ id: `${event.runId}-${event.timestamp}-${i}`, event }))
-  const historyItems = runHistory.map((run) => ({ id: run.runId + run.startedAt, run }))
+  const thoughtSteps = useMemo(() => liveEvents.slice(-12).map((e) => `${e.agent || 'router'}: ${e.summary || e.event}`), [liveEvents])
+  const logItems = useMemo(() => filteredEvents.slice(-50).reverse().map((event, i) => ({ id: `${event.runId}-${event.timestamp}-${i}`, event })), [filteredEvents])
+  const historyItems = useMemo(() => runHistory.slice(0, 50).map((run) => ({ id: run.runId + run.startedAt, run })), [runHistory])
 
   return (
     <div className="app">
-      <div className="iridescence-bg" aria-hidden="true">
-        <Iridescence color="#ffffff" hueShift={-1} saturation={1.1} brightness={0.58} contrast={3} speed={1.25} scale={0.9} detail={9} warp={1} rotation={0} mouseReact amplitude={0.18} stir={0.7} sheen={0.35} clickSwirl grain={0.65} fade={0} opacity={0.88} resolution={0.75} />
-        <div className="iridescence-overlay" />
+      <div className="liquid-chrome-bg" aria-hidden="true">
+        <Suspense fallback={null}>
+          <LiquidChrome color="#ffffff" speed={0.2} amplitude={0.3} detail={4} thickness={1} interactive exposure={theme === 'light' ? 1.15 : 1.45} lightMode={theme === 'light'} maxDevicePixelRatio={1.25} />
+        </Suspense>
+        <div className="liquid-chrome-overlay" />
       </div>
       <div className="app-content">
         <header className="header">
@@ -149,11 +172,12 @@ export default function App() {
             <button className="btn btn-primary" onClick={runPipeline} disabled={isRunning}>{isRunning ? 'Running...' : 'Run Night Shift'}</button>
             <span className="dry-run-badge">Dry-run only</span>
             <span className={`status-badge ${status}`}>{STATUS_LABELS[status] || status}</span>
+            <AnimatedThemeToggler theme={theme} onToggle={setTheme} />
             <SignalOrb state={signalOrbState} size={48} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
           </div>
         </header>
 
-        <section className="live-strip" aria-label="Latest run summary">
+        <Suspense fallback={null}><AnimatedContent className="live-strip" distance={40} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once aria-label="Latest run summary">
           <div><span>Latest run</span><strong>{latest.runId || 'No run yet'}</strong></div>
           <div><span>Repository</span><strong>{latest.repositoryPath || '—'}</strong></div>
           <div><span>Current task</span><strong>{latest.currentTask || '—'}</strong></div>
@@ -162,12 +186,13 @@ export default function App() {
           <div><span>Watch</span><strong>{latest.watchState || '—'}</strong></div>
           <div><span>Last event</span><strong>{latest.lastEvent ? `${latest.lastEvent.event} · ${new Date(latest.lastEvent.timestamp).toLocaleTimeString()}` : '—'}</strong></div>
           <div><span>Auto-refresh</span><strong>{lastRefresh ? lastRefresh.toLocaleTimeString() : 'connecting'}</strong></div>
-        </section>
+        </AnimatedContent></Suspense>
 
         <main className="main-content">
-          <Panel title="Live Communication Map" full spotlight="#a371f7">
+          <Panel theme={theme} title="Live Communication Map" full spotlight="#a371f7">
             <div className="communication-map">
-              <AgentRelay agents={AGENTS.map((a) => ({ ...a, task: agentStates[a.id].label }))} value={activeAgent} width="100%" spacing={12} duration={600} showTasks colored />
+              <AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: agentStates[a.id].label }))} value={activeAgent} label="NightShift" width={720} spacing={12} duration={720} showTasks colored onChange={setSelectedAgent} />
+              <p className="relay-detail">{(() => { const a = AGENTS.find((x) => x.id === (selectedAgent || activeAgent)); return `${a.name}: ${a.about} Current / last: ${agentStates[a.id].action}` })()}</p>
               <div className="path-row" aria-label="Agent handoffs">
                 {AGENTS.map((agent, idx) => (
                   <React.Fragment key={agent.id}>
@@ -190,13 +215,13 @@ export default function App() {
             </div>
           </Panel>
 
-          <Panel title="Live Activity Trace">
+          <Panel theme={theme} title="Live Activity Trace">
             {thoughtSteps.length ? (
               <ThoughtLine label="Agents working" doneLabel={status === 'passed' ? 'Repository clean' : 'Pipeline complete'} steps={thoughtSteps} working={isRunning || continuousState?.status === 'running'} elapsed={pipelineResult?.durationMs} showTimer />
             ) : <p className="empty-state">Ready. Run Night Shift or start Continuous Mode; real agent events will appear here.</p>}
           </Panel>
 
-          <Panel title="Decision Panel" spotlight="#d29922">
+          <Panel theme={theme} title="Decision Panel" spotlight="#d29922">
             {decisionPanel ? (
               <div className="decision-panel">
                 <p>Command <strong>npm run {decisionPanel.command}</strong> needs a human decision. Recording a decision does not edit the repository.</p>
@@ -205,8 +230,8 @@ export default function App() {
             ) : <p className="empty-state">No human decision required.</p>}
           </Panel>
 
-          <Panel title="Agent Status — click a card to see what the agent does" full>
-            <div className="agent-cards">
+          <Panel theme={theme} title="Agent Status — click a card to see what the agent does" full>
+            <Suspense fallback={null}><AnimatedContent className="agent-cards" distance={60} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} once>
               {AGENTS.map((agent, idx) => {
                 const state = agentStates[agent.id]
                 return (
@@ -237,16 +262,16 @@ export default function App() {
                   </TiltedCard>
                 )
               })}
-            </div>
+            </AnimatedContent></Suspense>
           </Panel>
 
-          <Panel title="Live Logs" full action={(
+          <Panel theme={theme} title="Live Logs" full action={(
             <div className="filter-buttons">
               {['all', 'accepted', 'rerouted', 'rejected'].map((f) => <button key={f} className={`filter-btn ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)}>{f}</button>)}
             </div>
           )}>
             {logItems.length ? (
-              <AnimatedList items={logItems} theme="dark" maxHeight="420px" renderItem={(item) => {
+              <AnimatedList items={logItems} theme={theme} maxHeight="420px" renderItem={(item) => {
                 const event = item.event
                 return (
                   <div className={`log-item ${event.decision || ''}`}>
@@ -266,7 +291,7 @@ export default function App() {
             ) : <p className="empty-state">No live events yet. The latest real run will appear here automatically.</p>}
             <h3 className="subheading">Run History</h3>
             {historyItems.length ? (
-              <AnimatedList items={historyItems} theme="dark" maxHeight="260px" renderItem={(item) => (
+              <AnimatedList items={historyItems} theme={theme} maxHeight="260px" renderItem={(item) => (
                 <div className="history-item">
                   <div className="history-info">
                     <span className="history-id">{item.run.runId}</span>
@@ -278,7 +303,7 @@ export default function App() {
             ) : <p className="empty-state">No runs recorded yet.</p>}
           </Panel>
 
-          <Panel title="Report & Audio Summary" full spotlight="#f85149">
+          <Panel theme={theme} title="Report & Audio Summary" full spotlight="#f85149">
             {pipelineResult ? (
               <div>
                 <div className="report-meta">

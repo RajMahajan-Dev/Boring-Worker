@@ -48,7 +48,7 @@ Agents solve every safe task immediately, block human tasks, then watch for chan
 
 ## Dashboard
 
-`npm run dashboard` serves http://127.0.0.1:4173 — a professional mission-control UI built with React Bits (JS + CSS): **Iridescence** animated background, **TiltedCard** agent cards (click a card to flip and read what that agent does), **AgentRelay** communication map, **SignalOrb** status, **ThoughtLine** activity trace, **AgentGate** human-decision panel, **AnimatedList** live logs/run history, **StatusMark** agent states, and **SpotlightCard** panels. The selector includes the real repo root `.` plus both examples. Logs, history, latest status, queue counts, agent cards, report, and audio summary auto-refresh from real run state; before any run everything truthfully shows Waiting/Idle with no fake decision labels. Audio uses the browser voice, free, no API key.
+`npm run dashboard` serves http://127.0.0.1:4173 — a professional mission-control UI built with React Bits (JS + CSS): **LiquidChrome** animated background (glass panels over it), **AnimatedContent** section reveals, **TiltedCard** agent cards (click a card to flip and read what that agent does), **AgentRelay** communication map, **SignalOrb** status, **ThoughtLine** activity trace, **AgentGate** human-decision panel, **AnimatedList** live logs/run history, **StatusMark** agent states, and **SpotlightCard** panels, with an animated dark/light theme toggler. The selector includes the real repo root `.` plus both examples. Logs, history, latest status, queue counts, agent cards, report, and audio summary auto-refresh from real run state; before any run everything truthfully shows Waiting/Idle with no fake decision labels. Audio uses the browser voice, free, no API key.
 
 ## Other use cases
 
