@@ -39,7 +39,7 @@ test('parseCliArgs: rejects path traversal in --out', () => {
   assert.notStrictEqual(parsedAbsolute.error, null);
 });
 
-test('runPipeline: sample-service style pipeline returns blocked with 5-agent timeline', async () => {
+test('runPipeline: sample-service style pipeline returns pr_ready with 5-agent timeline', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run dev and npm run demo.',
     'package.json': JSON.stringify({ scripts: { dev: 'node index.js', test: 'node --test' } })
@@ -48,12 +48,12 @@ test('runPipeline: sample-service style pipeline returns blocked with 5-agent ti
   const result = await runPipeline(tempDir, { applySafe: false, runTests: false });
   
   assert.strictEqual(result.agent, 'nightshift');
-  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.status, 'pr_ready');
   assert.strictEqual(result.mode, 'dry-run');
   assert.strictEqual(result.timeline.length, 5);
   
   const expectedAgents = ['scout', 'triager', 'fixer', 'verifier', 'reporter'];
-  const expectedStatuses = ['completed', 'completed', 'awaiting_human', 'completed', 'blocked'];
+  const expectedStatuses = ['completed', 'completed', 'pr_ready', 'completed', 'pr_ready'];
   for (let i = 0; i < 5; i++) {
     assert.strictEqual(result.timeline[i].agent, expectedAgents[i]);
     assert.strictEqual(result.timeline[i].status, expectedStatuses[i]);
@@ -66,13 +66,16 @@ test('runPipeline: sample-service style pipeline returns blocked with 5-agent ti
   // Timeline statuses match each agent's own result status.
   assert.strictEqual(result.timeline[0].status, 'completed');
   assert.strictEqual(result.timeline[1].status, 'completed');
-  assert.strictEqual(result.timeline[2].status, 'awaiting_human');
-  assert.strictEqual(result.timeline[4].status, 'blocked');
+  assert.strictEqual(result.timeline[2].status, 'pr_ready');
+  assert.strictEqual(result.timeline[4].status, 'pr_ready');
   
-  assert.strictEqual(result.summary.needsHuman, 1);
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.strictEqual(result.summary.needsHuman, 0);
   assert.strictEqual(result.summary.appliedChanges, 0);
   assert.ok(result.markdown.includes('Agent timeline'));
-  assert.ok(result.markdown.includes('Blocked'));
+  assert.ok(result.markdown.includes('pull request'));
+  assert.ok(result.spokenSummary.includes('pull request'));
+  assert.ok(!result.spokenSummary.includes('human must decide'));
   
   await fs.rm(tempDir, { recursive: true, force: true });
 });
@@ -116,7 +119,7 @@ test('runPipeline: temporary typo repository with applySafe returns passed, appl
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-test('runPipeline: needs_human task with applySafe remains blocked and edits nothing', async () => {
+test('runPipeline: propose_in_pr task with applySafe remains pr_ready and edits nothing', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run dev and npm run demo.',
     'package.json': JSON.stringify({ scripts: { dev: 'node index.js', test: 'node --test' } })
@@ -126,7 +129,7 @@ test('runPipeline: needs_human task with applySafe remains blocked and edits not
   
   const result = await runPipeline(tempDir, { applySafe: true, runTests: false });
   
-  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.status, 'pr_ready');
   assert.strictEqual(result.summary.appliedChanges, 0);
   
   const readme = await fs.readFile(path.join(tempDir, 'README.md'), 'utf8');
@@ -184,7 +187,7 @@ test('runPipeline: --out writes Markdown report inside project folder', async ()
   assert.strictEqual(result.reportPath, outFilePath);
   
   const writtenContent = await fs.readFile(resolvedOut, 'utf8');
-  assert.ok(writtenContent.includes('Night Shift Report'));
+  assert.ok(writtenContent.includes('Marigold Report'));
   assert.ok(writtenContent.includes('Agent timeline'));
   
   // Clean up written report and temp repo

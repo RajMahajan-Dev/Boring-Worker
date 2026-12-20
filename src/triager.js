@@ -1,6 +1,11 @@
 import { logEvent } from './agent.js';
 
-const RISKY_COMMANDS = ['deploy', 'publish', 'release', 'migrate', 'seed', 'reset', 'delete', 'clean'];
+export const RISKY_COMMANDS = ['deploy', 'publish', 'release', 'migrate', 'seed', 'reset', 'delete', 'clean', 'drop', 'destroy', 'wipe', 'truncate', 'purge', 'force-push'];
+const RISKY_PATTERNS = [/(^|[:_-])(deploy|publish|release|migrate|seed|reset|delete|drop|destroy|wipe|truncate|purge|clean)([:_-]|$)/, /(^|[:_-])prod(uction)?([:_-]|$)/];
+export function isRiskyCommand(cmd) {
+  const c = String(cmd || '').toLowerCase();
+  return RISKY_COMMANDS.includes(c) || RISKY_PATTERNS.some((re) => re.test(c));
+}
 
 function normalizeInput(input) {
   if (!input || typeof input !== 'object') return { missing: null };
@@ -25,7 +30,7 @@ function isTypoOrVariant(missingCmd, scriptKeys) {
   return null;
 }
 
-function createTask(command, decision, priority, reason, proposedAction, requiresHumanApproval) {
+function createTask(command, decision, priority, reason, proposedAction, requiresHumanApproval, extra = {}) {
   return {
     id: `missing-script-${command}`,
     type: 'missing_npm_script',
@@ -34,7 +39,8 @@ function createTask(command, decision, priority, reason, proposedAction, require
     priority,
     reason,
     proposedAction,
-    requiresHumanApproval
+    requiresHumanApproval,
+    ...extra
   };
 }
 
@@ -47,7 +53,7 @@ export function triageScoutResult(scoutResult) {
       agent: 'triager',
       status: 'failed',
       tasks: [],
-      summary: { total: 0, safeAutoFix: 0, needsHuman: 0, ignore: 0 },
+      summary: { total: 0, safeAutoFix: 0, proposeInPr: 0, extremeHumanApproval: 0, needsHuman: 0, ignore: 0 },
       error: 'Invalid Scout result: missing must be an array.'
     };
   }
@@ -57,7 +63,7 @@ export function triageScoutResult(scoutResult) {
       agent: 'triager',
       status: 'no_action',
       tasks: [],
-      summary: { total: 0, safeAutoFix: 0, needsHuman: 0, ignore: 0 }
+      summary: { total: 0, safeAutoFix: 0, proposeInPr: 0, extremeHumanApproval: 0, needsHuman: 0, ignore: 0 }
     };
   }
   
@@ -68,26 +74,28 @@ export function triageScoutResult(scoutResult) {
       agent: 'triager',
       status: 'no_action',
       tasks: [],
-      summary: { total: 0, safeAutoFix: 0, needsHuman: 0, ignore: 0 }
+      summary: { total: 0, safeAutoFix: 0, proposeInPr: 0, extremeHumanApproval: 0, needsHuman: 0, ignore: 0 }
     };
   }
   
   const tasks = [];
   let safeAutoFix = 0;
-  let needsHuman = 0;
+  let proposeInPr = 0;
+  let extremeHumanApproval = 0;
   let ignore = 0;
   
   for (const cmd of uniqueMissing) {
-    if (RISKY_COMMANDS.includes(cmd)) {
+    if (isRiskyCommand(cmd)) {
       tasks.push(createTask(
         cmd,
-        'needs_human',
+        'extreme_human_approval',
         'high',
-        `Command '${cmd}' is a risky operation. It is never safe to invent or automatically run this command.`,
-        'Ask a human to review and decide whether this command should be added, removed from README, or handled manually.',
-        true
+        `Command '${cmd}' is risky or destructive. Extreme case: a human must approve before anything is proposed or run.`,
+        'Extreme human approval required. Never invent, auto-fix, or run this command.',
+        true,
+        { extreme: true }
       ));
-      needsHuman++;
+      extremeHumanApproval++;
       continue;
     }
     
@@ -107,20 +115,21 @@ export function triageScoutResult(scoutResult) {
     
     tasks.push(createTask(
       cmd,
-      'needs_human',
+      'propose_in_pr',
       'medium',
-      `README mentions 'npm run ${cmd}', but package.json has no '${cmd}' script and the intended behaviour is unknown.`,
-      'Ask a human whether to add a new script, point to an existing script, or update the README.',
-      true
+      `README mentions 'npm run ${cmd}', but package.json has no '${cmd}' script. No approval gate: propose it in a pull request for the maintainer to review before merging.`,
+      `Propose in PR: maintainer adds a real '${cmd}' script, points README to an existing script, or removes the line. No executable script is invented.`,
+      false,
+      { extreme: false, suggestion: `Maintainer: add a real "${cmd}" script, or update the README line before merging.` }
     ));
-    needsHuman++;
+    proposeInPr++;
   }
   
   return {
     agent: 'triager',
     status: 'completed',
     tasks,
-    summary: { total: tasks.length, safeAutoFix, needsHuman, ignore }
+    summary: { total: tasks.length, safeAutoFix, proposeInPr, extremeHumanApproval, needsHuman: extremeHumanApproval, ignore }
   };
 }
 

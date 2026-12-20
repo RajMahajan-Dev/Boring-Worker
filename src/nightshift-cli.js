@@ -5,6 +5,7 @@ import path from 'node:path';
 export function parseCliArgs(args) {
   let repositoryPath = null;
   let applySafe = false;
+  let createPr = false;
   let runTests = false;
   let json = false;
   let out = null;
@@ -13,6 +14,8 @@ export function parseCliArgs(args) {
     const arg = args[i];
     if (arg === '--apply-safe') {
       applySafe = true;
+    } else if (arg === '--create-pr') {
+      createPr = true;
     } else if (arg === '--run-tests') {
       runTests = true;
     } else if (arg === '--json') {
@@ -53,7 +56,7 @@ export function parseCliArgs(args) {
     }
   }
   
-  return { repositoryPath, applySafe, runTests, json, out, error: null };
+  return { repositoryPath, applySafe, createPr, runTests, json, out, error: null };
 }
 
 async function main() {
@@ -62,13 +65,14 @@ async function main() {
   
   if (parsed.error) {
     console.error(`Error: ${parsed.error}`);
-    console.error('Usage: npm run nightshift -- <repositoryPath> [--apply-safe] [--run-tests] [--json] [--out <path.md>]');
+    console.error('Usage: npm run nightshift -- <repositoryPath> [--apply-safe] [--create-pr] [--run-tests] [--json] [--out <path.md>]');
     process.exit(1);
   }
   
   try {
     const result = await runPipeline(parsed.repositoryPath, {
       applySafe: parsed.applySafe,
+      createPr: parsed.createPr,
       runTests: parsed.runTests,
       out: parsed.out
     });

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { triageScoutResult, triageRepository } from './triager.js';
 
-test('triageScoutResult: demo missing returns needs_human and medium priority', () => {
+test('triageScoutResult: demo missing returns propose_in_pr, no approval gate', () => {
   const scoutResult = {
     readmeCommands: ['dev', 'demo'],
     scriptKeys: ['dev'],
@@ -13,10 +13,11 @@ test('triageScoutResult: demo missing returns needs_human and medium priority', 
   assert.strictEqual(result.status, 'completed');
   assert.strictEqual(result.tasks.length, 1);
   assert.strictEqual(result.tasks[0].command, 'demo');
-  assert.strictEqual(result.tasks[0].decision, 'needs_human');
+  assert.strictEqual(result.tasks[0].decision, 'propose_in_pr');
   assert.strictEqual(result.tasks[0].priority, 'medium');
-  assert.strictEqual(result.tasks[0].requiresHumanApproval, true);
-  assert.strictEqual(result.summary.needsHuman, 1);
+  assert.strictEqual(result.tasks[0].requiresHumanApproval, false);
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.strictEqual(result.summary.needsHuman, 0);
   assert.strictEqual(result.summary.safeAutoFix, 0);
 });
 
@@ -35,7 +36,7 @@ test('triageScoutResult: tests missing while test exists returns safe_auto_fix',
   assert.strictEqual(result.summary.safeAutoFix, 1);
 });
 
-test('triageScoutResult: deploy missing returns needs_human and high priority', () => {
+test('triageScoutResult: deploy missing returns extreme_human_approval and high priority', () => {
   const scoutResult = {
     readmeCommands: ['deploy'],
     scriptKeys: [],
@@ -44,10 +45,10 @@ test('triageScoutResult: deploy missing returns needs_human and high priority', 
   const result = triageScoutResult(scoutResult);
   assert.strictEqual(result.tasks.length, 1);
   assert.strictEqual(result.tasks[0].command, 'deploy');
-  assert.strictEqual(result.tasks[0].decision, 'needs_human');
+  assert.strictEqual(result.tasks[0].decision, 'extreme_human_approval');
   assert.strictEqual(result.tasks[0].priority, 'high');
   assert.strictEqual(result.tasks[0].requiresHumanApproval, true);
-  assert.ok(result.tasks[0].reason.includes('never safe to invent'));
+  assert.ok(result.tasks[0].reason.includes('Extreme case'));
 });
 
 test('triageScoutResult: empty missing returns no_action with no tasks', () => {
@@ -97,7 +98,9 @@ test('triageScoutResult: summary counts are correct', () => {
   const result = triageScoutResult(scoutResult);
   assert.strictEqual(result.summary.total, 3);
   assert.strictEqual(result.summary.safeAutoFix, 1);
-  assert.strictEqual(result.summary.needsHuman, 2);
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.strictEqual(result.summary.extremeHumanApproval, 1);
+  assert.strictEqual(result.summary.needsHuman, 1);
   assert.strictEqual(result.summary.ignore, 0);
 });
 

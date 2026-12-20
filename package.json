@@ -1,7 +1,7 @@
 {
-  "name": "nightshift-scout",
+  "name": "marigold-nightshift",
   "version": "1.0.0",
-  "description": "Boring-Worker: five Omega agents that continuously solve README maintenance tasks one by one",
+  "description": "Marigold fixes your repo at night. Wake up to a PR. Five Omega agents solving README maintenance one task at a time",
   "type": "module",
   "main": "src/agent.js",
   "scripts": {

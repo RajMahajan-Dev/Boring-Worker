@@ -27,7 +27,7 @@ const scoutTool = defineTool({
 
 const triagerTool = defineTool({
   name: 'triage_scout_result',
-  description: 'Triages missing commands: safe_auto_fix (typos), needs_human (risky/unknown)',
+  description: 'Triages missing commands: safe_auto_fix (typo), propose_in_pr (unknown), extreme_human_approval (risky only)',
   inputSchema: {
     type: 'object',
     properties: {
@@ -117,7 +117,7 @@ async function loadCheckpoint(runId, checkpointDir = '.omega/checkpoints') {
 }
 
 export async function runNightShift(options = {}) {
-  const { repositoryPath = '.', runId, dryRun = true, checkpointDir = '.omega/checkpoints', logDir = 'runs' } = options;
+  const { repositoryPath = '.', runId, dryRun = true, createPr = false, checkpointDir = '.omega/checkpoints', logDir = 'runs' } = options;
   const runIdValue = runId || `nightshift-${Date.now()}`;
   
   await fs.mkdir(checkpointDir, { recursive: true });
@@ -161,9 +161,10 @@ export async function runNightShift(options = {}) {
 
   // Execute underlying deterministic pipeline steps
   const { runPipeline } = await import('./pipeline.js');
-  const pipelineResult = await runPipeline(repositoryPath, { 
-    applySafe: !dryRun, 
-    runTests: false 
+  const pipelineResult = await runPipeline(repositoryPath, {
+    applySafe: createPr || !dryRun,
+    createPr,
+    runTests: false
   });
 
   // Pass input to real Omega flow to verify Omega agent flow runner

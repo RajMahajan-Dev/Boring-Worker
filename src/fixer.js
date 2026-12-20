@@ -1,11 +1,10 @@
 import { logEvent } from './agent.js';
 import { scoutRepository } from './agent.js';
-import { triageScoutResult } from './triager.js';
+import { triageScoutResult, isRiskyCommand } from './triager.js';
 import fs from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import path from 'node:path';
 
-const RISKY_COMMANDS = ['deploy', 'publish', 'release', 'migrate', 'seed', 'reset', 'delete', 'clean'];
 
 function findReplacement(missingCmd, scriptKeys) {
   const singular = missingCmd.replace(/s$/, '');
@@ -131,7 +130,7 @@ export async function fixRepository(repositoryPath, apply = false) {
   
   for (const task of triageResult.tasks) {
     if (task.decision === 'safe_auto_fix' && !task.requiresHumanApproval) {
-      if (RISKY_COMMANDS.includes(task.command)) {
+      if (isRiskyCommand(task.command)) {
         skipped.push({
           taskId: task.id,
           command: task.command,
@@ -179,9 +178,11 @@ export async function fixRepository(repositoryPath, apply = false) {
         taskId: task.id,
         command: task.command,
         decision: task.decision,
-        reason: task.decision === 'needs_human' 
-          ? 'Human approval is required, so Fixer made no change.'
-          : 'Task is not safe_auto_fix.'
+        reason: task.decision === 'extreme_human_approval'
+          ? 'Extreme case: human approval required, so Fixer made no change.'
+          : task.decision === 'propose_in_pr'
+            ? 'Proposed in a pull request for maintainer review. No script invented, no approval gate.'
+            : 'Task is not safe_auto_fix.'
       });
     }
   }
@@ -205,7 +206,10 @@ export async function fixRepository(repositoryPath, apply = false) {
     }
   }
   
-  const status = apply ? (planned > 0 ? 'completed' : 'no_action') : (skipped.length > 0 && planned === 0 ? 'awaiting_human' : 'dry_run');
+  const extremeSkipped = skipped.filter((t) => t.decision === 'extreme_human_approval').length;
+  const proposedInPr = skipped.filter((t) => t.decision === 'propose_in_pr').length;
+  const status = apply ? (planned > 0 ? 'completed' : proposedInPr > 0 ? 'pr_ready' : extremeSkipped > 0 ? 'awaiting_human' : 'no_action')
+    : (extremeSkipped > 0 && planned === 0 && proposedInPr === 0 ? 'awaiting_human' : proposedInPr > 0 && planned === 0 ? 'pr_ready' : 'dry_run');
   const mode = apply ? 'apply' : 'dry_run';
   
   const result = {
@@ -215,7 +219,7 @@ export async function fixRepository(repositoryPath, apply = false) {
     repositoryPath,
     changes,
     skipped,
-    summary: { planned, applied: apply ? appliedCount : 0, skipped: skipped.length }
+    summary: { planned, applied: apply ? appliedCount : 0, skipped: skipped.length, proposedInPr, extremeHumanApproval: extremeSkipped }
   };
   
   try {
@@ -233,7 +237,7 @@ export async function fixSingleTask(repositoryPath, task, scriptKeys, apply = fa
   if (!task || task.decision !== 'safe_auto_fix' || task.requiresHumanApproval) {
     return { status: 'skipped', change: null, reason: 'Task is not safe_auto_fix.' };
   }
-  if (RISKY_COMMANDS.includes(task.command)) {
+  if (isRiskyCommand(task.command)) {
     return { status: 'skipped', change: null, reason: `Command '${task.command}' is risky. Fixer never fixes risky commands.` };
   }
   const replacement = findReplacement(task.command, scriptKeys || []);

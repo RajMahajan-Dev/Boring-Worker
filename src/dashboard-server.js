@@ -13,16 +13,22 @@ const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
 const app = express();
 app.use(express.json());
 
-const ALLOWED_REPOS = ['.', 'examples/sample-service', 'examples/typo-service'];
-
-function validateRepositoryPath(repoPath) {
-  if (!repoPath || !ALLOWED_REPOS.includes(repoPath)) {
-    return false;
-  }
+/**
+ * Production repository path: a relative path inside the project root
+ * ('.' for the root itself). Absolute paths, traversal outside the
+ * root, and dependency/VCS folders are rejected.
+ */
+export function validateRepositoryPath(repoPath) {
+  if (!repoPath || typeof repoPath !== 'string' || repoPath.length > 300) return false;
+  if (path.isAbsolute(repoPath) || /^[a-zA-Z]:/.test(repoPath)) return false;
   const resolved = path.resolve(PROJECT_ROOT, repoPath);
+  const rel = path.relative(PROJECT_ROOT, resolved);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  if (rel.split(path.sep).some((part) => ['node_modules', '.git', 'logs', 'runs'].includes(part))) return false;
   try {
-    const stat = statSync(resolved);
-    return stat.isDirectory();
+    return statSync(resolved).isDirectory()
+      && statSync(path.join(resolved, 'README.md')).isFile()
+      && statSync(path.join(resolved, 'package.json')).isFile();
   } catch {
     return false;
   }
@@ -36,7 +42,7 @@ app.post('/api/run', async (req, res) => {
   const { repositoryPath } = req.body;
   
   if (!repositoryPath || !validateRepositoryPath(repositoryPath)) {
-    return res.status(400).json({ error: 'Invalid repositoryPath. Must be one of: ' + ALLOWED_REPOS.join(', ') });
+    return res.status(400).json({ error: 'Invalid repositoryPath. Use a relative path inside the project root (for example . ) containing README.md and package.json.' });
   }
 
   try {
@@ -52,7 +58,7 @@ app.get('/api/run-stream', async (req, res) => {
   const repositoryPath = req.query.repositoryPath;
   
   if (!repositoryPath || !validateRepositoryPath(repositoryPath)) {
-    return res.status(400).json({ error: 'Invalid repositoryPath. Must be one of: ' + ALLOWED_REPOS.join(', ') });
+    return res.status(400).json({ error: 'Invalid repositoryPath. Use a relative path inside the project root (for example . ) containing README.md and package.json.' });
   }
 
   res.setHeader('Content-Type', 'text/event-stream');

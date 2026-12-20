@@ -7,6 +7,7 @@ import fs from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 
 function isValidRepositoryPath(repoPath) {
   if (!repoPath) return false;
@@ -60,7 +61,7 @@ function generateSpokenSummary(result) {
   const missingText = missingCount === 1 ? `one missing command, ${missing[0]}` : 
     missingCount > 1 ? `${missingCount} missing commands` : 'no missing commands';
   
-  let spoken = `Night Shift finished with status ${status}. `;
+  let spoken = `Marigold finished with status ${status}. `;
   
   if (missingCount > 0) {
     spoken += `Scout found ${missingText}. `;
@@ -70,7 +71,8 @@ function generateSpokenSummary(result) {
   
   const applied = summary?.appliedChanges || 0;
   const planned = summary?.plannedChanges || 0;
-  const needsHuman = summary?.needsHuman || 0;
+  const needsHuman = summary?.extremeHumanApproval ?? summary?.needsHuman ?? 0;
+  const proposeInPr = summary?.proposeInPr || 0;
   
   if (status === 'passed') {
     spoken += 'No files were changed. Everything is clean.';
@@ -81,15 +83,11 @@ function generateSpokenSummary(result) {
       spoken += `Fixer planned ${planned} safe correction${planned > 1 ? 's' : ''} but did not apply it${planned > 1 ? 's' : ''}. `;
     }
     spoken += 'Review the change before applying.';
+  } else if (status === 'pr_ready') {
+    spoken += `Proposed in a pull request for maintainer review. No approval gate and no script was invented.`;
   } else if (status === 'blocked') {
-    if (needsHuman > 0) {
-      const humanCommands = missing.filter(c => 
-        result.results?.triager?.tasks?.some(t => t.command === c && t.decision === 'needs_human')
-      );
-      spoken += `A human must decide what ${humanCommands.join(', ')} should do before this repository can be fixed safely.`;
-    } else {
-      spoken += 'A human decision is required.';
-    }
+    const extreme = missing.filter(c => result.results?.triager?.tasks?.some(t => t.command === c && t.decision === 'extreme_human_approval'));
+    spoken += `Extreme case: human approval is required for risky ${extreme.join(', ') || 'command'}.`;
   } else {
     spoken += 'Run failed. Fix the error and try again.';
   }
@@ -112,7 +110,8 @@ function validateOutPath(outPath) {
 }
 
 export async function runPipeline(repositoryPath, options = {}) {
-  const { applySafe = false, runTests = false, out = null, onEvent = null, logDir = 'logs' } = options;
+  const { runTests = false, out = null, onEvent = null, logDir = 'logs', createPr = false, ghCommand = undefined } = options;
+  const applySafe = createPr ? true : Boolean(options.applySafe);
   const runId = generateRunId();
   const logFilePath = getLogFilePath(logDir);
   const startedAt = new Date().toISOString();
@@ -123,7 +122,8 @@ export async function runPipeline(repositoryPath, options = {}) {
   }
   
   const timeline = [];
-  const mode = applySafe ? 'apply-safe' : 'dry-run';
+  const mode = createPr ? 'create-pr' : applySafe ? 'apply-safe' : 'dry-run';
+  let prContext = null;
   
   const emit = (eventData) => {
     if (typeof onEvent === 'function') {
@@ -143,6 +143,12 @@ export async function runPipeline(repositoryPath, options = {}) {
 
   const startEntry = createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.');
   await log(startEntry);
+  if (createPr) {
+    prContext = await preparePrBranch(repositoryPath, runId);
+    await log(createLogEntry(runId, 'pr_branch', 'fixer', prContext.ok ? 'prepared' : 'failed', repositoryPath, mode, null,
+      prContext.ok ? `PR branch ${prContext.branch} prepared. Agents never push to main.` : `PR branch failed: ${prContext.error}`));
+    if (!prContext.ok) return buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, prContext.error, runId, logFilePath);
+  }
   
   // 1. Scout
   const scoutStart = new Date().toISOString();
@@ -187,18 +193,20 @@ export async function runPipeline(repositoryPath, options = {}) {
     triageResult = triageScoutResult(scoutResult);
     const triageEndTime = Date.now();
     const safeFix = triageResult.summary.safeAutoFix;
-    const needsHum = triageResult.summary.needsHuman;
+    const proposeInPr = triageResult.summary.proposeInPr || 0;
+    const needsHum = triageResult.summary.extremeHumanApproval || 0;
     timeline.push({
       agent: 'triager',
       status: 'completed',
       startedAt: triageStart,
       finishedAt: new Date(triageEndTime).toISOString(),
       durationMs: triageEndTime - triageStartTime,
-      summary: `${safeFix} safe auto-fix, ${needsHum} needs human.`
+      summary: `${safeFix} safe auto-fix, ${proposeInPr} propose in PR, ${needsHum} extreme approval.`
     });
-    await log(createLogEntry(runId, 'agent_completed', 'triager', 'completed', repositoryPath, mode, triageEndTime - triageStartTime, `${safeFix} safe auto-fix, ${needsHum} needs human.`));
+    await log(createLogEntry(runId, 'agent_completed', 'triager', 'completed', repositoryPath, mode, triageEndTime - triageStartTime, `${safeFix} safe auto-fix, ${proposeInPr} propose in PR, ${needsHum} extreme approval.`));
     if (safeFix > 0) await decision('triager', 'fixer', 'accepted', 'Safe auto-fix task accepted by Fixer.');
-    if (needsHum > 0) await decision('triager', 'human', 'rerouted', 'Needs-human task rerouted to Human Gate.');
+    if (proposeInPr > 0) await decision('triager', 'reporter', 'accepted', 'Unknown command proposed in PR for maintainer review. No approval gate.');
+    if (needsHum > 0) await decision('triager', 'human', 'rerouted', 'Extreme risky task rerouted to Human Gate.');
   } catch (err) {
     const triageEndTime = Date.now();
     timeline.push({
@@ -232,7 +240,8 @@ export async function runPipeline(repositoryPath, options = {}) {
       summary: fixSummary
     });
     await log(createLogEntry(runId, 'agent_completed', 'fixer', 'completed', repositoryPath, mode, fixEndTime - fixStartTime, fixSummary));
-    await decision('fixer', 'verifier', fixResult.summary.skipped > 0 && fixResult.summary.planned === 0 ? 'rejected' : 'accepted', fixResult.summary.skipped > 0 && fixResult.summary.planned === 0 ? 'Fixer rejected unsafe task; Verifier confirms blocked state.' : 'Fixer result accepted by Verifier.');
+    const extremeSkipped = fixResult.summary.extremeHumanApproval || 0;
+    await decision('fixer', 'verifier', extremeSkipped > 0 && fixResult.summary.planned === 0 ? 'rejected' : 'accepted', extremeSkipped > 0 ? 'Fixer refused extreme risky task; human approval required.' : 'Fixer result accepted by Verifier.');
   } catch (err) {
     const fixEndTime = Date.now();
     timeline.push({
@@ -257,7 +266,8 @@ export async function runPipeline(repositoryPath, options = {}) {
     const verifierEndTime = Date.now();
     let verifierSummary = '';
     if (verifierResult.status === 'passed') verifierSummary = 'Repository is clean and verified.';
-    else if (verifierResult.status === 'blocked') verifierSummary = 'Blocked by a human decision.';
+    else if (verifierResult.status === 'blocked') verifierSummary = 'Extreme case: human approval required.';
+    else if (verifierResult.status === 'pr_ready') verifierSummary = 'PR proposal ready for maintainer review.';
     else if (verifierResult.status === 'fix_pending') verifierSummary = 'Safe fix pending review.';
     else verifierSummary = 'Verification failed.';
     
@@ -345,7 +355,9 @@ export async function runPipeline(repositoryPath, options = {}) {
     missingCommands: scoutResult.missing || [],
     summary: {
       safeAutoFix: triageResult.summary.safeAutoFix || 0,
-      needsHuman: triageResult.summary.needsHuman || 0,
+      proposeInPr: triageResult.summary.proposeInPr || 0,
+      extremeHumanApproval: triageResult.summary.extremeHumanApproval || 0,
+      needsHuman: triageResult.summary.extremeHumanApproval || 0,
       plannedChanges: fixResult.summary.planned || 0,
       appliedChanges: fixResult.summary.applied || 0
     },
@@ -370,6 +382,27 @@ export async function runPipeline(repositoryPath, options = {}) {
     `## Spoken summary\n${spokenSummary}\n\n## Safety`
   );
   
+  let pullRequest = null;
+  if (createPr && prContext?.ok) {
+    const needsReportFile = (triageResult.summary.proposeInPr || 0) > 0 || (triageResult.summary.extremeHumanApproval || 0) > 0;
+    let reportFile = null;
+    if (needsReportFile) {
+      reportFile = 'nightshift-report.md';
+      await fs.writeFile(path.join(prContext.root, reportFile), finalMarkdown, 'utf8');
+    }
+    const relReadme = path.relative(prContext.root, path.resolve(repositoryPath, 'README.md'));
+    const files = [...new Set([relReadme, reportFile].filter(Boolean))];
+    pullRequest = await finalizePullRequest(prContext, {
+      runId, ghCommand,
+      title: `Night Shift: README maintenance (${status})`,
+      body: buildPrBody({ runId, status, summary: fullResult.summary, markdown: finalMarkdown, tasks: triageResult.tasks }),
+      files
+    });
+    await log(createLogEntry(runId, 'pull_request', 'reporter', pullRequest.status, repositoryPath, mode, null,
+      pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}` : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}`));
+    finalMarkdown += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
+  }
+
   const finalObject = {
     agent: 'nightshift',
     status,
@@ -392,11 +425,14 @@ export async function runPipeline(repositoryPath, options = {}) {
     summary: {
       missingCommands: scoutResult.missing || [],
       safeAutoFix: triageResult.summary.safeAutoFix || 0,
-      needsHuman: triageResult.summary.needsHuman || 0,
+      proposeInPr: triageResult.summary.proposeInPr || 0,
+      extremeHumanApproval: triageResult.summary.extremeHumanApproval || 0,
+      needsHuman: triageResult.summary.extremeHumanApproval || 0,
       plannedChanges: fixResult.summary.planned || 0,
       appliedChanges: fixResult.summary.applied || 0
     },
     reportPath,
+    pullRequest,
     logError,
     markdown: finalMarkdown
   };
@@ -404,14 +440,14 @@ export async function runPipeline(repositoryPath, options = {}) {
     await fs.mkdir(logDir, { recursive: true });
     await fs.writeFile(path.join(logDir, 'latest-result.json'), JSON.stringify(finalObject, null, 2), 'utf8');
   } catch { /* dashboard falls back to logs */ }
-  await decision('verifier', status === 'blocked' ? 'human' : 'reporter', status === 'blocked' ? 'rerouted' : 'accepted', status === 'blocked' ? 'Verifier rerouted blocked result to Human Gate.' : 'Verifier result accepted by Reporter.');
+  await decision('verifier', status === 'blocked' ? 'human' : 'reporter', status === 'blocked' ? 'rerouted' : 'accepted', status === 'blocked' ? 'Extreme case rerouted to Human Gate.' : 'Verifier result accepted by Reporter.');
   return finalObject;
 }
 
 function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline, errorMsg, runId, logFilePath) {
   const finishedAt = new Date().toISOString();
   const durationMs = Date.now() - startTime;
-  const markdown = `# Night Shift Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nNight Shift could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${errorMsg}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`;
+  const markdown = `# Marigold Report\n\nRepository: ${repositoryPath}\nStatus: failed\nMode: ${mode}\nApplied changes: 0\n\n## Headline\nMarigold could not complete verification.\n\n## Next action\nFix the reported error, then run Reporter again.\n\nError: ${errorMsg}\n\n## Safety\n- No files were edited by Reporter.\n- No missing script was invented.\n- No target-repository command was run.`;
   
   const fullResult = {
     status: 'failed',

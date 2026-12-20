@@ -9,17 +9,18 @@ async function main() {
   const targetPath = args[1] || '.';
 
   if (!command || (command !== 'run' && command !== 'resume' && command !== 'launch' && command !== 'continuous')) {
-    console.error('Usage: node src/omega-cli.js <run|resume|launch|continuous> [repositoryPath] [options]\nContinuous: node src/omega-cli.js continuous <repositoryPath> --hours 6 --apply-safe');
+    console.error('Usage: node src/omega-cli.js <run|resume|launch|continuous> [repositoryPath] [options]\nContinuous: node src/omega-cli.js continuous <repositoryPath> --hours 6 --create-pr');
     process.exit(1);
   }
 
   if (command === 'run') {
-    const dryRun = !args.includes('--apply');
+    const createPr = args.includes('--create-pr');
+    const dryRun = !createPr && !args.includes('--apply');
     const runId = args.includes('--run-id') ? args[args.indexOf('--run-id') + 1] : undefined;
     
     console.log(`[Omega CLI] Starting run on ${targetPath} (dryRun: ${dryRun})`);
     try {
-      const result = await runNightShift({ repositoryPath: targetPath, dryRun, runId });
+      const result = await runNightShift({ repositoryPath: targetPath, dryRun, runId, createPr });
       console.log('[Omega CLI] Run completed successfully:', JSON.stringify(result, null, 2));
     } catch (err) {
       console.error('[Omega CLI] Run failed:', err.message);
@@ -35,9 +36,10 @@ async function main() {
     console.log(`[Omega CLI] Resuming run ${runId} on ${repositoryPath}`);
     try {
       const applySafe = args.includes('--apply-safe') ? true : undefined;
+      const createPr = args.includes('--create-pr') ? true : undefined;
       let result;
       try {
-        result = await resumeContinuous(runId, { repositoryPath, applySafe });
+        result = await resumeContinuous(runId, { repositoryPath, applySafe, createPr });
       } catch (err) {
         if (!/No continuous checkpoint/.test(err.message)) throw err;
         result = await resumeNightShift(runId, { repositoryPath });
@@ -48,7 +50,8 @@ async function main() {
       process.exit(1);
     }
   } else if (command === 'continuous') {
-    const applySafe = args.includes('--apply-safe');
+    const createPr = args.includes('--create-pr');
+    const applySafe = createPr || args.includes('--apply-safe');
     const hours = args.includes('--hours') ? Number(args[args.indexOf('--hours') + 1]) : 6;
     const seconds = args.includes('--seconds') ? Number(args[args.indexOf('--seconds') + 1]) : null;
     const runId = args.includes('--run-id') ? args[args.indexOf('--run-id') + 1] : undefined;
@@ -56,10 +59,10 @@ async function main() {
       console.error('Invalid duration. Example: node src/omega-cli.js continuous . --hours 6 --apply-safe');
       process.exit(1);
     }
-    console.log(`[Continuous] Solving tasks one by one on ${targetPath} (${applySafe ? 'apply-safe' : 'dry-run'}), then watching. No 15-minute wait.`);
+    console.log(`[Continuous] Solving tasks one by one on ${targetPath} (${createPr ? 'create-pr' : applySafe ? 'apply-safe' : 'dry-run'}), then watching. No 15-minute wait.`);
     try {
-      const result = await runContinuous({ repositoryPath: targetPath, applySafe, runId, durationMs: seconds !== null ? seconds * 1000 : hours * 3600 * 1000 });
-      console.log('[Continuous] Final result:', JSON.stringify({ runId: result.runId, status: result.status, counts: result.counts, spokenSummary: result.spokenSummary, logPath: result.logPath, checkpointPath: result.checkpointPath }, null, 2));
+      const result = await runContinuous({ repositoryPath: targetPath, applySafe, createPr, runId, durationMs: seconds !== null ? seconds * 1000 : hours * 3600 * 1000 });
+      console.log('[Continuous] Final result:', JSON.stringify({ runId: result.runId, status: result.status, counts: result.counts, spokenSummary: result.spokenSummary, pullRequest: result.pullRequest || null, logPath: result.logPath, checkpointPath: result.checkpointPath }, null, 2));
       if (result.status === 'failed') process.exit(1);
     } catch (err) {
       console.error('[Continuous] Failed:', err.message);

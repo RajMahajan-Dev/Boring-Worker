@@ -61,7 +61,7 @@ test('fixRepository: apply mode changes npm run tests to npm run test', async ()
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-test('fixRepository: needs_human demo task is skipped and no file changes', async () => {
+test('fixRepository: propose_in_pr demo task is skipped for PR proposal and no file changes', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run dev and npm run demo.',
     'package.json': JSON.stringify({ scripts: { dev: 'node index.js', test: 'node --test' } })
@@ -69,12 +69,13 @@ test('fixRepository: needs_human demo task is skipped and no file changes', asyn
   
   const result = await fixRepository(tempDir, false);
   
-  assert.strictEqual(result.status, 'awaiting_human');
+  assert.strictEqual(result.status, 'pr_ready');
   assert.strictEqual(result.changes.length, 0);
   assert.strictEqual(result.skipped.length, 1);
   assert.strictEqual(result.skipped[0].command, 'demo');
-  assert.strictEqual(result.skipped[0].decision, 'needs_human');
+  assert.strictEqual(result.skipped[0].decision, 'propose_in_pr');
   assert.strictEqual(result.summary.skipped, 1);
+  assert.strictEqual(result.summary.proposedInPr, 1);
   
   // Verify README.md was NOT changed
   const readme = await fs.readFile(path.join(tempDir, 'README.md'), 'utf8');
@@ -203,7 +204,7 @@ test('fixRepository: singular form typo (test vs tests)', async () => {
   await fs.rm(tempDir, { recursive: true, force: true });
 });
 
-test('fixRepository: no clear match when multiple scripts exist -> needs_human', async () => {
+test('fixRepository: no clear match when multiple scripts exist -> propose_in_pr', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run demo.',
     'package.json': JSON.stringify({ scripts: { demo1: 'echo 1', demo2: 'echo 2' } })
@@ -211,11 +212,11 @@ test('fixRepository: no clear match when multiple scripts exist -> needs_human',
   
   const result = await fixRepository(tempDir, false);
   
-  // No clear match, Triager marks as needs_human, Fixer skips
+  // No clear match: propose in PR, Fixer invents nothing
   assert.strictEqual(result.changes.length, 0);
   assert.ok(result.skipped.length > 0);
-  assert.strictEqual(result.skipped[0].decision, 'needs_human');
-  assert.ok(result.skipped[0].reason.includes('Human approval is required'));
+  assert.strictEqual(result.skipped[0].decision, 'propose_in_pr');
+  assert.ok(result.skipped[0].reason.includes('pull request'));
   
   await fs.rm(tempDir, { recursive: true, force: true });
 });

@@ -13,7 +13,7 @@ async function createTempRepo(files) {
   return tempDir;
 }
 
-test('generateReport: sample-service style blocked result produces correct Markdown', async () => {
+test('generateReport: sample-service style pr_ready result produces correct Markdown', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run dev and npm run demo.',
     'package.json': JSON.stringify({ scripts: { dev: 'node index.js', test: 'node --test' } })
@@ -22,13 +22,13 @@ test('generateReport: sample-service style blocked result produces correct Markd
   const result = await generateReport(tempDir, false);
   
   assert.strictEqual(result.agent, 'reporter');
-  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.status, 'pr_ready');
   assert.strictEqual(result.repositoryPath, tempDir);
-  assert.ok(result.markdown.includes('Status: blocked'));
+  assert.ok(result.markdown.includes('Status: pr_ready'));
   assert.ok(result.markdown.includes('demo'));
-  assert.ok(result.markdown.includes('needs_human'));
-  assert.ok(result.markdown.includes('Human decision required'));
-  assert.ok(result.markdown.includes('Ask a human what `npm run demo` should do'));
+  assert.ok(result.markdown.includes('propose_in_pr'));
+  assert.ok(result.markdown.includes('Extreme human approval required: no'));
+  assert.ok(result.markdown.includes('Open a pull request proposing `npm run demo`'));
   assert.ok(result.markdown.includes('Reporter did not edit any file'));
   assert.ok(result.markdown.includes('No missing script was invented'));
   assert.ok(result.markdown.includes('No target-repository command was run'));
@@ -120,7 +120,7 @@ test('generateReport: JSON output contains all required fields', async () => {
   const result = await generateReport(tempDir, true);
   
   assert.strictEqual(result.agent, 'reporter');
-  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.status, 'pr_ready');
   assert.strictEqual(result.repositoryPath, tempDir);
   assert.ok(typeof result.headline === 'string' && result.headline.length > 0);
   assert.ok(typeof result.nextAction === 'string' && result.nextAction.length > 0);
@@ -128,7 +128,8 @@ test('generateReport: JSON output contains all required fields', async () => {
   assert.strictEqual(result.summary.missingCommands.length, 1);
   assert.strictEqual(result.summary.missingCommands[0], 'demo');
   assert.strictEqual(result.summary.safeAutoFix, 0);
-  assert.strictEqual(result.summary.needsHuman, 1);
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.strictEqual(result.summary.needsHuman, 0);
   assert.strictEqual(result.summary.plannedChanges, 0);
   assert.strictEqual(result.summary.appliedChanges, 0);
   assert.ok(typeof result.markdown === 'string' && result.markdown.length > 0);

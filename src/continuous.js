@@ -6,6 +6,7 @@ import { scoutRepository } from './agent.js';
 import { triageScoutResult } from './triager.js';
 import { fixSingleTask } from './fixer.js';
 import { verifyRepository } from './verifier.js';
+import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -19,25 +20,27 @@ export function continuousCounts(state) {
   return {
     solved: state.completed.length,
     planned: state.planned.length,
+    proposed: (state.proposed || []).length,
     blocked: state.blocked.length,
     remaining: state.queue.length,
-    totalProcessed: state.completed.length + state.planned.length + state.blocked.length
+    totalProcessed: state.completed.length + state.planned.length + (state.proposed || []).length + state.blocked.length
   };
 }
 
 function spoken(state, status) {
   const c = continuousCounts(state);
-  if (status === 'passed') return `Night Shift continuous mode finished passed. Solved ${c.solved} safe task${c.solved === 1 ? '' : 's'} one by one. Repository is clean. No human decision is needed.`;
-  if (status === 'blocked') return `Night Shift continuous mode solved ${c.solved} safe tasks and planned ${c.planned}. ${c.blocked} task${c.blocked === 1 ? '' : 's'} need a human decision: ${state.blocked.map((t) => t.command).join(', ')}. Safe work is done.`;
-  if (status === 'fix_pending') return `Night Shift continuous mode planned ${c.planned} safe correction${c.planned === 1 ? '' : 's'} in dry-run and edited nothing. Review, then run with apply-safe.`;
-  if (status === 'interrupted') return `Night Shift continuous mode stopped after ${c.totalProcessed} tasks. Checkpoint saved. Resume continues from the next unfinished task.`;
-  return 'Night Shift continuous mode failed. Check the log and run again.';
+  if (status === 'passed') return `Marigold continuous mode finished passed. Solved ${c.solved} safe task${c.solved === 1 ? '' : 's'} one by one. Repository is clean. No human decision is needed.`;
+  if (status === 'blocked') return `Marigold continuous mode solved ${c.solved} safe tasks. Extreme case: human approval required for risky ${state.blocked.map((t) => t.command).join(', ')}.`;
+  if (status === 'pr_ready') return `Marigold continuous mode solved ${c.solved} safe tasks and proposed ${(state.proposed || []).map((t) => t.command).join(', ')} in a pull request for maintainer review. No approval gate, no script invented.`;
+  if (status === 'fix_pending') return `Marigold continuous mode planned ${c.planned} safe correction${c.planned === 1 ? '' : 's'} in dry-run and edited nothing. Review, then run with apply-safe.`;
+  if (status === 'interrupted') return `Marigold continuous mode stopped after ${c.totalProcessed} tasks. Checkpoint saved. Resume continues from the next unfinished task.`;
+  return 'Marigold continuous mode failed. Check the log and run again.';
 }
 
 function markdown(state, status, summaryText) {
   const c = continuousCounts(state);
   const lines = [
-    '# Night Shift Continuous Report', '',
+    '# Marigold Continuous Report', '',
     `Repository: ${state.repositoryPath}`,
     `Status: ${status}`,
     `Mode: ${state.mode}`,
@@ -46,21 +49,24 @@ function markdown(state, status, summaryText) {
     `Finished: ${state.finishedAt || now()}`,
     `Solved: ${c.solved}`,
     `Planned (dry-run): ${c.planned}`,
-    `Blocked (needs human): ${c.blocked}`,
+    `Proposed in PR: ${c.proposed}`,
+    `Blocked (extreme approval only): ${c.blocked}`,
     `Remaining in queue: ${c.remaining}`, '',
     '## Solved one by one',
     ...(state.completed.length ? state.completed.map((t, i) => `${i + 1}. ${t.from} -> ${t.to} (applied, verified)`) : ['- none']), '',
     '## Planned, not applied',
     ...(state.planned.length ? state.planned.map((t) => `- ${t.from} -> ${t.to}`) : ['- none']), '',
-    '## Blocked, human decision required',
+    '## Proposed in pull request (maintainer reviews before merging)',
+    ...((state.proposed || []).length ? state.proposed.map((t) => `- npm run ${t.command}: ${t.suggestion || t.reason}`) : ['- none']), '',
+    '## Blocked, extreme human approval only',
     ...(state.blocked.length ? state.blocked.map((t) => `- npm run ${t.command}: ${t.reason}`) : ['- none']), '',
     '## Spoken summary', summaryText, '',
     '## Safety',
     '- Safe tasks were solved sequentially, never on a fixed interval.',
     '- Only README.md typo corrections to one clear existing script were applied in apply-safe mode.',
     '- package.json was never edited and no script was invented.',
-    '- needs_human and risky commands were never auto-fixed.',
-    '- No branch, commit, push, or pull request was made by the agents.', ''
+    '- Unknown commands are proposed in a pull request; no script is invented. Human approval is only for extreme risky commands.',
+    state.createPr ? '- Safe fixes were committed on a nightshift branch for a pull request. Agents never push to main and never merge.' : '- No branch, commit, push, or pull request was made (dry-run/apply-safe local mode).', ''
   ];
   return lines.join('\n');
 }
@@ -125,7 +131,7 @@ class ContinuousRun {
       await this.emit('agent_completed', { agent: 'scout', status: 'completed', summary: scout.missing.length ? `Found ${scout.missing.length} missing command(s): ${scout.missing.join(', ')}.` : 'No missing README commands found.', decision: 'accepted', fromAgent: 'scout', toAgent: 'triager' });
       const triage = triageScoutResult(scout);
       if (triage.status === 'failed') throw new Error(triage.error);
-      await this.emit('agent_completed', { agent: 'triager', status: 'completed', summary: `${triage.summary.safeAutoFix} safe auto-fix, ${triage.summary.needsHuman} needs human.` });
+      await this.emit('agent_completed', { agent: 'triager', status: 'completed', summary: `${triage.summary.safeAutoFix} safe auto-fix, ${triage.summary.proposeInPr || 0} propose in PR, ${triage.summary.extremeHumanApproval || 0} extreme approval.` });
 
       const processed = new Set(this.state.processedKeys);
       // Resume: a queued task from checkpoint goes first, then fresh scan tasks.
@@ -140,15 +146,22 @@ class ContinuousRun {
         const task = this.state.queue[0];
         this.state.currentTask = task.command;
         const started = Date.now();
-        await this.emit('task_started', { agent: task.decision === 'safe_auto_fix' ? 'fixer' : 'triager', status: 'started', command: task.command, task, summary: `Task ${task.command}: ${task.decision}.`, decision: task.decision === 'safe_auto_fix' ? 'accepted' : 'rerouted', fromAgent: 'triager', toAgent: task.decision === 'safe_auto_fix' ? 'fixer' : 'human' });
+        await this.emit('task_started', { agent: task.decision === 'safe_auto_fix' ? 'fixer' : 'triager', status: 'started', command: task.command, task, summary: `Task ${task.command}: ${task.decision}.`, decision: task.decision === 'extreme_human_approval' ? 'rerouted' : 'accepted', fromAgent: 'triager', toAgent: task.decision === 'safe_auto_fix' ? 'fixer' : task.decision === 'propose_in_pr' ? 'reporter' : 'human' });
 
-        if (task.decision !== 'safe_auto_fix') {
+        if (task.decision === 'propose_in_pr') {
+          this.state.queue.shift();
+          (this.state.proposed ||= []).push({ command: task.command, decision: task.decision, reason: task.reason, suggestion: task.suggestion, finishedAt: now() });
+          this.state.processedKeys.push(this.processedKey(task));
+          this.state.currentTask = null;
+          this.tasksThisSession++;
+          await this.emit('task_proposed', { agent: 'reporter', status: 'pr_ready', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} proposed in PR for maintainer review. No approval gate. Continuing.`, decision: 'accepted', fromAgent: 'triager', toAgent: 'reporter' });
+        } else if (task.decision !== 'safe_auto_fix') {
           this.state.queue.shift();
           this.state.blocked.push({ command: task.command, decision: task.decision, reason: task.reason, finishedAt: now() });
           this.state.processedKeys.push(this.processedKey(task));
           this.state.currentTask = null;
           this.tasksThisSession++;
-          await this.emit('task_blocked', { agent: 'triager', status: 'blocked', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} blocked: human decision required. Continuing with next task.`, decision: 'rerouted', fromAgent: 'triager', toAgent: 'human' });
+          await this.emit('task_blocked', { agent: 'triager', status: 'blocked', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} extreme case: human approval required. Continuing with next task.`, decision: 'rerouted', fromAgent: 'triager', toAgent: 'human' });
         } else {
           const fix = await fixSingleTask(this.state.repositoryPath, task, scout.scriptKeys, this.state.applySafe);
           const verifier = await verifyRepository(this.state.repositoryPath, false);
@@ -251,17 +264,42 @@ class ContinuousRun {
   async run() {
     try {
       await this.emit('run_started', { status: 'running', summary: `Continuous mode started on ${this.state.repositoryPath} (${this.state.mode}). Tasks solve one by one, no 15-minute wait.` });
+      if (this.state.createPr && !this.state.prContext?.ok) {
+        this.state.prContext = await preparePrBranch(this.state.repositoryPath, this.state.runId);
+        await this.emit('pr_branch', { agent: 'fixer', status: this.state.prContext.ok ? 'prepared' : 'failed', summary: this.state.prContext.ok ? `PR branch ${this.state.prContext.branch} prepared. Agents never push to main.` : `PR branch failed: ${this.state.prContext.error}` });
+        if (!this.state.prContext.ok) throw new Error(this.state.prContext.error);
+      }
       let result = await this.solvePhase();
       if (result !== 'interrupted') result = await this.watchPhase();
       const c = continuousCounts(this.state);
       const status = result === 'interrupted' ? 'interrupted'
         : c.blocked > 0 ? 'blocked'
+        : c.proposed > 0 ? 'pr_ready'
         : c.planned > 0 ? 'fix_pending' : 'passed';
       this.state.status = status;
       this.state.finishedAt = now();
       this.state.currentTask = null;
       const spokenSummary = spoken(this.state, status);
-      const report = markdown(this.state, status, spokenSummary);
+      let report = markdown(this.state, status, spokenSummary);
+      let pullRequest = this.state.pullRequest || null;
+      if (this.state.createPr && status !== 'interrupted' && this.state.prContext?.ok && !pullRequest) {
+        let reportFile = null;
+        if (c.proposed > 0 || c.blocked > 0) {
+          reportFile = 'nightshift-report.md';
+          await fs.writeFile(path.join(this.state.prContext.root, reportFile), report, 'utf8');
+        }
+        const relReadme = path.relative(this.state.prContext.root, path.resolve(this.state.repositoryPath, 'README.md'));
+        const tasks = [...(this.state.proposed || []), ...this.state.blocked];
+        pullRequest = await finalizePullRequest(this.state.prContext, {
+          runId: this.state.runId, ghCommand: this.options.ghCommand,
+          title: `Night Shift: README maintenance (${status})`,
+          body: buildPrBody({ runId: this.state.runId, status, summary: { plannedChanges: c.planned, appliedChanges: c.solved }, markdown: report, tasks }),
+          files: [...new Set([relReadme, reportFile].filter(Boolean))]
+        });
+        this.state.pullRequest = pullRequest;
+        report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
+        await this.emit('pull_request', { agent: 'reporter', status: pullRequest.status, summary: pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}` : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}` });
+      }
       await fs.mkdir(this.runDir, { recursive: true });
       await fs.writeFile(path.join(this.runDir, 'report.md'), report, 'utf8');
       const finalResult = {
@@ -269,13 +307,14 @@ class ContinuousRun {
         repositoryPath: this.state.repositoryPath, mode: this.state.mode,
         startedAt: this.state.startedAt, finishedAt: this.state.finishedAt,
         endTime: this.state.endTime, counts: c,
-        completed: this.state.completed, planned: this.state.planned, blocked: this.state.blocked,
+        completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked, pullRequest,
         queue: this.state.queue, spokenSummary, markdown: report,
         logPath: path.join(this.runDir, 'events.jsonl'),
         checkpointPath: path.join(this.runDir, 'checkpoint.json'),
         summary: {
-          missingCommands: this.state.blocked.map((t) => t.command),
-          safeAutoFix: c.solved + c.planned, needsHuman: c.blocked,
+          missingCommands: [...(this.state.proposed || []), ...this.state.blocked].map((t) => t.command),
+          safeAutoFix: c.solved + c.planned, proposeInPr: c.proposed,
+          extremeHumanApproval: c.blocked, needsHuman: c.blocked,
           plannedChanges: c.planned, appliedChanges: c.solved
         },
         timeline: ['scout', 'triager', 'fixer', 'verifier', 'reporter'].map((agent) => ({
@@ -291,7 +330,7 @@ class ContinuousRun {
       await fs.writeFile(path.join(this.runDir, 'result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
       await fs.mkdir(this.logsDir, { recursive: true });
       await fs.writeFile(path.join(this.logsDir, 'latest-result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
-      await this.emit(status === 'interrupted' ? 'run_interrupted' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
+      await this.emit(status === 'interrupted' ? 'run_interrupted' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, proposed ${c.proposed}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
       await this.checkpoint();
       return finalResult;
     } catch (err) {
@@ -313,11 +352,12 @@ export async function runContinuous(options = {}) {
   const startedAt = now();
   const state = {
     runId: options.runId || `continuous-${Date.now()}`,
-    repositoryPath, applySafe: Boolean(options.applySafe),
-    mode: options.applySafe ? 'apply-safe' : 'dry-run',
+    repositoryPath, createPr: Boolean(options.createPr),
+    applySafe: Boolean(options.createPr || options.applySafe),
+    mode: options.createPr ? 'create-pr' : options.applySafe ? 'apply-safe' : 'dry-run',
     status: 'running', startedAt,
     endTime: new Date(Date.now() + durationMs).toISOString(),
-    finishedAt: null, queue: [], completed: [], planned: [], blocked: [],
+    finishedAt: null, queue: [], completed: [], planned: [], proposed: [], blocked: [], prContext: null, pullRequest: null,
     processedKeys: [], currentTask: null, watchState: 'solving',
     lastEvent: null, updatedAt: startedAt, counts: null
   };
@@ -332,9 +372,10 @@ export async function resumeContinuous(runId, options = {}) {
   catch { throw new Error(`No continuous checkpoint found for run ${runId} at ${checkpointPath}.`); }
   if (options.repositoryPath) state.repositoryPath = options.repositoryPath;
   if (!validRepo(state.repositoryPath)) throw new Error(`Invalid repositoryPath: '${state.repositoryPath}' must be an existing directory.`);
-  if (options.applySafe !== undefined) {
-    state.applySafe = Boolean(options.applySafe);
-    state.mode = state.applySafe ? 'apply-safe' : 'dry-run';
+  if (options.createPr !== undefined) state.createPr = Boolean(options.createPr);
+  if (options.applySafe !== undefined || state.createPr) {
+    state.applySafe = Boolean(state.createPr || options.applySafe);
+    state.mode = state.createPr ? 'create-pr' : state.applySafe ? 'apply-safe' : 'dry-run';
     if (state.applySafe && state.planned.length) {
       const plannedCmds = new Set(state.planned.map((t) => t.command));
       state.processedKeys = state.processedKeys.filter((k) => !plannedCmds.has(k.split(':')[0]));

@@ -1,34 +1,50 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense, memo } from 'react'
 import { AgentRelay } from './components/AgentRelay'
 import { SignalOrb } from './components/SignalOrb'
-import { AgentGate } from './components/AgentGate'
 import { AnimatedList } from './components/AnimatedList'
 import { StatusMark } from './components/StatusMark'
 import { ThoughtLine } from './components/ThoughtLine'
 import { SpotlightCard } from './components/SpotlightCard'
 import TiltedCard, { TiltedCardLayer } from './components/TiltedCard'
 import AnimatedThemeToggler from './components/AnimatedThemeToggler'
+import RubberSegment from './components/RubberSegment'
 const LiquidChrome = lazy(() => import('./components/LiquidChrome'))
 const AnimatedContent = lazy(() => import('./components/AnimatedContent'))
-import { REPOSITORIES, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary, filterLogs } from './runState.js'
+import { DEFAULT_REPOSITORY, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary, filterLogs } from './runState.js'
 
 const AGENTS = [
-  { id: 'scout', name: 'Scout', color: '#58a6ff', initials: 'SC', about: 'Reads README.md and package.json. Finds npm commands mentioned in README that do not exist as scripts. Read-only. Sends missing commands to Triager.' },
-  { id: 'triager', name: 'Triager', color: '#a371f7', initials: 'TR', about: 'Decides each missing command: safe_auto_fix for one clear typo, needs_human for unknown or risky commands, no_action when clean. Sends safe tasks to Fixer and human tasks to Human Gate.' },
-  { id: 'fixer', name: 'Fixer', color: '#3fb950', initials: 'FX', about: 'Solves safe tasks one by one. In apply-safe mode edits only the README.md typo to the existing script. Never edits package.json, never invents scripts, never fixes needs_human tasks.' },
-  { id: 'verifier', name: 'Verifier', color: '#d29922', initials: 'VF', about: 'Rechecks the repo after Fixer. Confirms README commands now exist, safe fix applied or pending, human blockers remain, and final status is passed, blocked, fix_pending, or failed.' },
-  { id: 'reporter', name: 'Reporter', color: '#f85149', initials: 'RP', about: 'Writes the final report, logs, next action and spoken summary. Tells the human what was solved, what is blocked, and what to do next.' }
+  { id: 'scout', name: 'Scout', color: '#7cc7ff', initials: 'SC', about: 'Sniffs README commands. Missing one? I flag it, fast.' },
+  { id: 'triager', name: 'Triager', color: '#c4a7ff', initials: 'TR', about: 'Typo? Fix it. Unknown? PR it. Risky? Stop!' },
+  { id: 'fixer', name: 'Fixer', color: '#7fe0a8', initials: 'FX', about: 'Tiny README typos only. No invented scripts, ever.' },
+  { id: 'verifier', name: 'Verifier', color: '#ffd97a', initials: 'VF', about: 'Rechecks everything. Clean, PR-ready, or extreme only.' },
+  { id: 'reporter', name: 'Reporter', color: '#ffb3ab', initials: 'RP', about: 'Writes the story: report, logs, spoken summary.' }
 ]
 const CONNECTORS = [
   { key: 'scout-triager' }, { key: 'triager-fixer' },
   { key: 'fixer-verifier' }, { key: 'verifier-reporter' }
 ]
-const STATUS_LABELS = { idle: 'Idle', running: 'Running', passed: 'Passed', blocked: 'Blocked', fix_pending: 'Fix pending', failed: 'Failed', interrupted: 'Interrupted' }
+const STATUS_LABELS = { idle: 'Idle', running: 'Running', passed: 'Passed', blocked: 'Extreme approval', fix_pending: 'Fix pending', pr_ready: 'PR ready', failed: 'Failed', interrupted: 'Interrupted' }
 
-const Panel = memo(function Panel({ title, children, full = false, action = null, spotlight = '#58a6ff', theme = 'dark' }) {
+
+function MarigoldMark() {
+  const petals = [0, 45, 90, 135, 180, 225, 270, 315]
+  return (
+    <svg className="marigold-mark" viewBox="0 0 48 48" width="34" height="34" aria-hidden="true">
+      {petals.map((a) => (
+        <ellipse key={a} cx="24" cy="13" rx="6.5" ry="10" fill="#ffb703" opacity="0.85" transform={`rotate(${a} 24 24)`} />
+      ))}
+      {petals.map((a) => (
+        <ellipse key={`i${a}`} cx="24" cy="17" rx="4.5" ry="7" fill="#fb8500" opacity="0.9" transform={`rotate(${a + 22.5} 24 24)`} />
+      ))}
+      <circle cx="24" cy="24" r="5.5" fill="#ffe08a" stroke="#fb8500" strokeWidth="1.5" />
+    </svg>
+  )
+}
+
+const Panel = memo(function Panel({ title, children, full = false, action = null, spotlight = '#58a6ff', theme = 'dark', detailsHref = null }) {
   const inner = (
     <SpotlightCard theme={theme} spotlightColor={spotlight} intensity={0.06} className="panel-spotlight">
-      <div className="panel-header"><h2>{title}</h2>{action}</div>
+      <div className="panel-header"><h2>{title}</h2><span className="panel-actions">{action}{detailsHref && <a className="view-details" href={detailsHref}>View details</a>}</span></div>
       <div className="panel-content">{children}</div>
     </SpotlightCard>
   )
@@ -42,7 +58,15 @@ const Panel = memo(function Panel({ title, children, full = false, action = null
 })
 
 export default function App() {
-  const [repositoryPath, setRepositoryPath] = useState('.')
+  const [repositoryPath, setRepositoryPath] = useState(DEFAULT_REPOSITORY)
+  const [logTab, setLogTab] = useState('logs')
+  const [expanded, setExpanded] = useState(null)
+  const [route, setRoute] = useState(() => (window.location.hash.replace('#/', '') || 'overview'))
+  useEffect(() => {
+    const onHash = () => setRoute(window.location.hash.replace('#/', '') || 'overview')
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
   const [isRunning, setIsRunning] = useState(false)
   const [pipelineResult, setPipelineResult] = useState(null)
   const [liveEvents, setLiveEvents] = useState([])
@@ -77,8 +101,9 @@ export default function App() {
         const latestId = data.continuousState?.runId || data.latestResult?.runId || runs[0]?.runId
         const latestEvents = latestId ? events.filter((e) => e.runId === latestId) : events.slice(-30)
         if (latestEvents.length) setLiveEvents(latestEvents)
-        if (data.latestResult?.status === 'blocked' && data.latestResult.summary?.needsHuman > 0) {
-          setDecisionPanel((prev) => (prev?.runId === data.latestResult.runId ? prev : { command: data.latestResult.summary.missingCommands?.[0] || 'demo', runId: data.latestResult.runId }))
+        if (data.latestResult?.status === 'blocked' && data.latestResult.summary?.extremeHumanApproval > 0) {
+          const cmd = data.latestResult.results?.triager?.tasks?.find((t) => t.decision === 'extreme_human_approval')?.command || data.latestResult.summary.missingCommands?.[0]
+          setDecisionPanel((prev) => (prev?.runId === data.latestResult.runId ? prev : { command: cmd, runId: data.latestResult.runId }))
         } else if (data.latestResult) setDecisionPanel(null)
       }
     } catch { /* next refresh retries */ }
@@ -102,7 +127,7 @@ export default function App() {
       const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ''
       const handle = (type, data) => {
         if (type === 'pipeline') setLiveEvents((prev) => [...prev, data])
-        else if (type === 'result') { setPipelineResult(data); if (data.status === 'blocked') setDecisionPanel({ command: data.summary?.missingCommands?.[0] || 'demo', runId: data.runId }) }
+        else if (type === 'result') { setPipelineResult(data); if (data.status === 'blocked' && data.summary?.extremeHumanApproval > 0) setDecisionPanel({ command: data.results?.triager?.tasks?.find((t) => t.decision === 'extreme_human_approval')?.command || data.summary?.missingCommands?.[0], runId: data.runId }) }
         else if (type === 'error') setPipelineResult({ status: 'failed', error: data.error, summary: {}, markdown: '', spokenSummary: '' })
       }
       while (true) {
@@ -145,7 +170,7 @@ export default function App() {
   const activeAgent = AGENTS.find((a) => agentStates[a.id].status === 'running')?.id || (status === 'idle' ? 'scout' : 'reporter')
   const signalOrbState = audioPlaying ? 'speaking' : isRunning || continuousState?.status === 'running' ? 'thinking' : 'idle'
   const filteredEvents = useMemo(() => filterLogs(liveEvents, filter), [liveEvents, filter])
-  const thoughtSteps = useMemo(() => liveEvents.slice(-12).map((e) => `${e.agent || 'router'}: ${e.summary || e.event}`), [liveEvents])
+  const thoughtSteps = useMemo(() => liveEvents.length ? liveEvents.slice(-8).map((e) => `${e.agent || 'router'}: ${e.summary || e.event}`) : (pipelineResult?.timeline || []).map((t) => `${t.agent}: ${t.summary}`), [liveEvents, pipelineResult])
   const logItems = useMemo(() => filteredEvents.slice(-50).reverse().map((event, i) => ({ id: `${event.runId}-${event.timestamp}-${i}`, event })), [filteredEvents])
   const historyItems = useMemo(() => runHistory.slice(0, 50).map((run) => ({ id: run.runId + run.startedAt, run })), [runHistory])
 
@@ -153,7 +178,7 @@ export default function App() {
     <div className="app">
       <div className="liquid-chrome-bg" aria-hidden="true">
         <Suspense fallback={null}>
-          <LiquidChrome color="#ffffff" speed={0.2} amplitude={0.3} detail={4} thickness={1} interactive exposure={theme === 'light' ? 1.15 : 1.45} lightMode={theme === 'light'} maxDevicePixelRatio={1.25} />
+          <LiquidChrome color="#fff6cf" speed={0.12} amplitude={0.18} detail={2} thickness={1.1} interactive rippleStrength={0.6} rippleSize={0.8} exposure={theme === 'light' ? 1.05 : 1.25} lightMode={theme === 'light'} maxDevicePixelRatio={1} />
         </Suspense>
         <div className="liquid-chrome-overlay" />
       </div>
@@ -161,38 +186,47 @@ export default function App() {
         <header className="header">
           <div className="header-left">
             <p className="eyebrow">WeMakeDevs Night Shift</p>
-            <h1>Boring-Worker</h1>
-            <span className="subtitle">Five Omega agents solving repository maintenance one task at a time</span>
+            <h1 className="brand"><MarigoldMark />Marigold</h1>
+            <span className="subtitle">Marigold fixes your repo at night. Wake up to a PR.</span>
           </div>
           <div className="controls">
-            <label className="sr-only" htmlFor="repo-select">Repository</label>
-            <select id="repo-select" value={repositoryPath} onChange={(e) => setRepositoryPath(e.target.value)} disabled={isRunning}>
-              {REPOSITORIES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
-            </select>
+            <label className="repo-label" htmlFor="repo-path">Repository</label>
+            <input id="repo-path" className="repo-input" value={repositoryPath} onChange={(e) => setRepositoryPath(e.target.value)} disabled={isRunning} placeholder="." aria-label="Repository path inside project root" />
             <button className="btn btn-primary" onClick={runPipeline} disabled={isRunning}>{isRunning ? 'Running...' : 'Run Night Shift'}</button>
-            <span className="dry-run-badge">Dry-run only</span>
+            <span className="dry-run-badge">PR review · dry-run</span>
             <span className={`status-badge ${status}`}>{STATUS_LABELS[status] || status}</span>
             <AnimatedThemeToggler theme={theme} onToggle={setTheme} />
-            <SignalOrb state={signalOrbState} size={48} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
+            <SignalOrb state={signalOrbState} size={36} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
           </div>
         </header>
+        <nav className="page-nav" aria-label="Dashboard pages">
+          <RubberSegment
+            items={[{ value: 'overview', label: 'Overview' }, { value: 'agents', label: 'Agents' }, { value: 'logs', label: 'Logs' }, { value: 'history', label: 'History' }, { value: 'report', label: 'Report' }, { value: 'decisions', label: 'PR' }]}
+            value={['overview', 'agents', 'logs', 'history', 'report', 'decisions'].includes(route) ? route : 'overview'}
+            onChange={(next) => { window.location.hash = `#/${next}` }}
+            size="sm" equalSlots draggable stretch={100} squash={3}
+            trackColor="rgba(255,248,205,.38)" thumbColor="#fffdf0" textColor="#5c501e" activeTextColor="#3d3410"
+            aria-label="Dashboard pages" />
+        </nav>
 
+        <div key={route} className="page-transition">
+        {route === 'overview' ? (<>
         <Suspense fallback={null}><AnimatedContent className="live-strip" distance={40} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} trigger="mount" once aria-label="Latest run summary">
           <div><span>Latest run</span><strong>{latest.runId || 'No run yet'}</strong></div>
           <div><span>Repository</span><strong>{latest.repositoryPath || '—'}</strong></div>
           <div><span>Current task</span><strong>{latest.currentTask || '—'}</strong></div>
           <div><span>Queue</span><strong>{latest.queue.length ? latest.queue.join(' → ') : 'empty'}</strong></div>
-          <div><span>Solved / Planned / Blocked / Remaining</span><strong>{latest.counts.solved} / {latest.counts.planned} / {latest.counts.blocked} / {latest.counts.remaining}</strong></div>
+          <div><span>Solved / Planned / PR / Extreme</span><strong>{latest.counts.solved} / {latest.counts.planned} / {latest.counts.proposed || 0} / {latest.counts.blocked}</strong></div>
           <div><span>Watch</span><strong>{latest.watchState || '—'}</strong></div>
           <div><span>Last event</span><strong>{latest.lastEvent ? `${latest.lastEvent.event} · ${new Date(latest.lastEvent.timestamp).toLocaleTimeString()}` : '—'}</strong></div>
           <div><span>Auto-refresh</span><strong>{lastRefresh ? lastRefresh.toLocaleTimeString() : 'connecting'}</strong></div>
         </AnimatedContent></Suspense>
 
         <main className="main-content">
-          <Panel theme={theme} title="Live Communication Map" full spotlight="#a371f7">
+          <Panel theme={theme} title="Live Communication Map" full spotlight="#d8c2ff" detailsHref="#/agents">
             <div className="communication-map">
-              <AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: agentStates[a.id].label }))} value={activeAgent} label="NightShift" width={720} spacing={12} duration={720} showTasks colored onChange={setSelectedAgent} />
-              <p className="relay-detail">{(() => { const a = AGENTS.find((x) => x.id === (selectedAgent || activeAgent)); return `${a.name}: ${a.about} Current / last: ${agentStates[a.id].action}` })()}</p>
+              <div className="relay-compact"><AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: agentStates[a.id].label }))} value={activeAgent} label="Marigold" width={720} spacing={8} duration={720} showTasks colored onChange={setSelectedAgent} /></div>
+              <p className="relay-detail">{(() => { const a = AGENTS.find((x) => x.id === (selectedAgent || activeAgent)); return `${a.name}: ${a.about}` })()}</p>
               <div className="path-row" aria-label="Agent handoffs">
                 {AGENTS.map((agent, idx) => (
                   <React.Fragment key={agent.id}>
@@ -209,34 +243,43 @@ export default function App() {
                   </React.Fragment>
                 ))}
                 {(decisionLabels['triager-human'] || decisionLabels['verifier-human']) && (
-                  <div className="path-node"><div className="node-circle human-circle"><span className="agent-initials">HG</span></div><span className="node-label">Human Gate</span><span className="node-task">Decision required</span></div>
+                  <div className="path-node"><div className="node-circle human-circle"><span className="agent-initials">!</span></div><span className="node-label">Extreme</span><span className="node-task">Approval only</span></div>
                 )}
               </div>
             </div>
           </Panel>
 
-          <Panel theme={theme} title="Live Activity Trace">
+          <Panel theme={theme} title="Live Activity Trace" detailsHref="#/logs">
             {thoughtSteps.length ? (
               <ThoughtLine label="Agents working" doneLabel={status === 'passed' ? 'Repository clean' : 'Pipeline complete'} steps={thoughtSteps} working={isRunning || continuousState?.status === 'running'} elapsed={pipelineResult?.durationMs} showTimer />
             ) : <p className="empty-state">Ready. Run Night Shift or start Continuous Mode; real agent events will appear here.</p>}
           </Panel>
 
-          <Panel theme={theme} title="Decision Panel" spotlight="#d29922">
+          <Panel theme={theme} title="Approval" spotlight="#ffd97a" detailsHref="#/decisions">
             {decisionPanel ? (
-              <div className="decision-panel">
-                <p>Command <strong>npm run {decisionPanel.command}</strong> needs a human decision. Recording a decision does not edit the repository.</p>
-                <AgentGate title="Human decision required" description={`npm run ${decisionPanel.command} is missing. Allow Night Shift to record approval for a future fix, or deny it.`} decision={null} showScope reversible onDecision={handleDecision} width={380} />
+              <div className="approval-card extreme">
+                <p className="approval-title">Extreme case</p>
+                <p><strong>npm run {decisionPanel.command}</strong> is risky. Nothing runs without you.</p>
+                <div className="approval-actions">
+                  <button className="btn btn-secondary" onClick={() => handleDecision('deny')}>Deny</button>
+                  <button className="btn btn-primary" onClick={() => handleDecision('allow')}>Allow</button>
+                </div>
               </div>
-            ) : <p className="empty-state">No human decision required.</p>}
+            ) : (
+              <div className="approval-card">
+                <p className="approval-title">No approval needed</p>
+                <p>PR review handles it. Maintainer checks before merging.</p>
+              </div>
+            )}
           </Panel>
 
-          <Panel theme={theme} title="Agent Status — click a card to see what the agent does" full>
+          <Panel theme={theme} title="Agent Status — click a card" full detailsHref="#/agents">
             <Suspense fallback={null}><AnimatedContent className="agent-cards" distance={60} duration={0.8} ease="power3.out" blur={6} stagger={0.08} threshold={0.1} once>
               {AGENTS.map((agent, idx) => {
                 const state = agentStates[agent.id]
                 return (
                   <TiltedCard key={agent.id} captionText={`${agent.name}: click to flip`}
-                    containerWidth="100%" containerHeight="210px" imageWidth="100%" imageHeight="210px"
+                    containerWidth="100%" containerHeight="92px" imageWidth="100%" imageHeight="92px"
                     rotateAmplitude={10} scaleOnHover={1.02} glare={0.55} shadow={0.65}
                     showTooltip flipOnClick gyroscope={false} trackWindow={false} floating={false}
                     intro introDelay={idx * 70} radius={18} perspective={900} smoothness={0.65} parallax={0.7}
@@ -245,7 +288,7 @@ export default function App() {
                       <div className="tilt-face tilt-back">
                         <div className="agent-card-header"><strong>{agent.name}</strong><span className="hint">Click to return</span></div>
                         <p>{agent.about}</p>
-                        <p className="tilt-task">Current / last task: {state.action}</p>
+                        <p className="tilt-task">{state.label}</p>
                       </div>
                     )}>
                     <TiltedCardLayer depth={24}>
@@ -265,64 +308,193 @@ export default function App() {
             </AnimatedContent></Suspense>
           </Panel>
 
-          <Panel theme={theme} title="Live Logs" full action={(
+          <Panel theme={theme} title="Activity" action={(
             <div className="filter-buttons">
-              {['all', 'accepted', 'rerouted', 'rejected'].map((f) => <button key={f} className={`filter-btn ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)}>{f}</button>)}
+              <button className={`filter-btn ${logTab === 'logs' ? 'active' : ''}`} onClick={() => setLogTab('logs')}>Logs</button>
+              <button className={`filter-btn ${logTab === 'history' ? 'active' : ''}`} onClick={() => setLogTab('history')}>History</button>
+              <button className="filter-btn" onClick={() => setExpanded(logTab)}>Expand</button>
             </div>
           )}>
-            {logItems.length ? (
-              <AnimatedList items={logItems} theme={theme} maxHeight="420px" renderItem={(item) => {
-                const event = item.event
-                return (
-                  <div className={`log-item ${event.decision || ''}`}>
-                    <div className="log-icon">{event.agent ? event.agent.charAt(0).toUpperCase() : 'NS'}</div>
-                    <div className="log-content">
-                      <div className="log-header">
-                        <span className="log-time">{new Date(event.timestamp).toLocaleTimeString()}</span>
-                        <span className="log-event">{String(event.event || '').replace(/_/g, ' ')}</span>
-                        {event.fromAgent && event.toAgent && <span className="log-path">{event.fromAgent} → {event.toAgent}</span>}
-                        {event.decision && <span className={`log-decision ${event.decision}`}>{event.decision}</span>}
+            {logTab === 'logs' ? (
+              logItems.length ? (
+                <div className="compact-list">{logItems.slice(0, 3).map((item) => {
+                  const event = item.event
+                  return (
+                    <div key={item.id} className={`log-item ${event.decision || ''}`}>
+                      <div className="log-icon">{event.agent ? event.agent.charAt(0).toUpperCase() : 'NS'}</div>
+                      <div className="log-content">
+                        <div className="log-header">
+                          <span className="log-time">{new Date(event.timestamp).toLocaleTimeString()}</span>
+                          <span className="log-event">{String(event.event || '').replace(/_/g, ' ')}</span>
+                          {event.decision && <span className={`log-decision ${event.decision}`}>{event.decision}</span>}
+                        </div>
+                        <div className="log-message">{event.summary || event.message || ''}</div>
                       </div>
-                      <div className="log-message">{event.summary || event.message || ''}</div>
                     </div>
+                  )
+                })}</div>
+              ) : <p className="empty-state">No live events yet.</p>
+            ) : (
+              historyItems.length ? (
+                <div className="compact-list">{historyItems.slice(0, 3).map((item) => (
+                  <div key={item.id} className="history-item">
+                    <div className="history-info">
+                      <span className="history-id">{item.run.runId}</span>
+                      <div className="history-meta"><span>{new Date(item.run.startedAt).toLocaleString()}</span><span>{item.run.repositoryPath}</span><span>{item.run.mode}</span>{item.run.counts && <span>solved {item.run.counts.solved} · PR {item.run.counts.proposed || 0} · extreme {item.run.counts.blocked}</span>}</div>
+                    </div>
+                    <span className={`history-status ${item.run.finalStatus || 'running'}`}>{STATUS_LABELS[item.run.finalStatus] || item.run.finalStatus || 'running'}</span>
                   </div>
-                )
-              }} />
-            ) : <p className="empty-state">No live events yet. The latest real run will appear here automatically.</p>}
-            <h3 className="subheading">Run History</h3>
-            {historyItems.length ? (
-              <AnimatedList items={historyItems} theme={theme} maxHeight="260px" renderItem={(item) => (
-                <div className="history-item">
-                  <div className="history-info">
-                    <span className="history-id">{item.run.runId}</span>
-                    <div className="history-meta"><span>{new Date(item.run.startedAt).toLocaleString()}</span><span>{item.run.repositoryPath}</span><span>{item.run.mode}</span>{item.run.counts && <span>solved {item.run.counts.solved} · blocked {item.run.counts.blocked}</span>}</div>
-                  </div>
-                  <span className={`history-status ${item.run.finalStatus || 'running'}`}>{item.run.finalStatus || 'running'}</span>
-                </div>
-              )} />
-            ) : <p className="empty-state">No runs recorded yet.</p>}
+                ))}</div>
+              ) : <p className="empty-state">No runs recorded yet.</p>
+            )}
           </Panel>
 
-          <Panel theme={theme} title="Report & Audio Summary" full spotlight="#f85149">
+          <Panel theme={theme} title="Report & Audio" spotlight="#ffb3ab" detailsHref="#/report">
             {pipelineResult ? (
-              <div>
-                <div className="report-meta">
-                  <span><strong>Run ID:</strong> {pipelineResult.runId || '—'}</span>
-                  <span><strong>Mode:</strong> {pipelineResult.mode || 'dry-run'}</span>
-                  <span><strong>Planned:</strong> {pipelineResult.summary?.plannedChanges ?? pipelineResult.counts?.planned ?? 0}</span>
-                  <span><strong>Applied:</strong> {pipelineResult.summary?.appliedChanges ?? pipelineResult.counts?.solved ?? 0}</span>
+              <div className="report-compact">
+                <div className="meta-chips">
+                  <span>Run <strong>{String(pipelineResult.runId || '—').slice(0, 12)}</strong></span>
+                  <span>Mode <strong>{pipelineResult.mode || 'dry-run'}</strong></span>
+                  <span>Planned <strong>{pipelineResult.summary?.plannedChanges ?? pipelineResult.counts?.planned ?? 0}</strong></span>
+                  <span>Applied <strong>{pipelineResult.summary?.appliedChanges ?? pipelineResult.counts?.solved ?? 0}</strong></span>
+                  <span>PR <strong>{pipelineResult.pullRequest?.status || (pipelineResult.status === 'pr_ready' ? 'ready to propose' : '—')}</strong></span>
                 </div>
-                {pipelineResult.spokenSummary && <div className="spoken-summary"><strong>Spoken summary:</strong> {pipelineResult.spokenSummary}</div>}
+                {pipelineResult.spokenSummary && <div className="spoken-summary">{pipelineResult.spokenSummary}</div>}
                 <div className="audio-controls">
                   <button className="btn btn-primary" onClick={playAudio} disabled={audioPlaying || !pipelineResult.spokenSummary}>{audioPlaying ? 'Playing...' : 'Play Audio'}</button>
-                  <button className="btn btn-secondary" onClick={stopAudio} disabled={!audioPlaying}>Stop Audio</button>
+                  <button className="btn btn-secondary" onClick={stopAudio} disabled={!audioPlaying}>Stop</button>
+                  <button className="btn btn-secondary" onClick={() => setExpanded('report')}>Full report</button>
                 </div>
-                <div className="report-panel"><pre className="report-content">{pipelineResult.markdown || pipelineResult.error || ''}</pre></div>
               </div>
-            ) : <p className="empty-state">Run the pipeline to generate a report. The latest completed report loads here automatically after refresh.</p>}
+            ) : <p className="empty-state">Run Night Shift to generate a report.</p>}
           </Panel>
         </main>
-        <footer className="footer"><span>Boring-Worker Night Shift — Omega agents, Continuous Mode, React Bits UI</span><a href="https://reactbits.dev" target="_blank" rel="noopener noreferrer">reactbits.dev</a></footer>
+        </>) : (
+          <section className="detail-page">
+            <a className="back-link" href="#/overview">← Back to overview</a>
+            {route === 'agents' && (<>
+              <div className="detail-card"><h2>Agents</h2><p>Five Omega agents, one queue, solved one by one. Unknown commands go to a PR; only extreme risky commands need approval.</p></div>
+              <div className="detail-grid">{AGENTS.map((agent) => (
+                <div key={agent.id} className="detail-card">
+                  <h2><span className="agent-icon" style={{ background: agent.color }}>{agent.initials}</span> {agent.name}</h2>
+                  <p>{agent.about}</p>
+                  <p><strong>Status:</strong> {agentStates[agent.id].label}</p>
+                  <p><strong>Current / last:</strong> {agentStates[agent.id].action}</p>
+                </div>
+              ))}</div>
+            </>)}
+            {route === 'logs' && (
+              <div className="detail-card"><h2>Live Logs</h2>
+                <div className="filter-buttons" style={{ marginBottom: '.7rem' }}>
+                  {['all', 'accepted', 'rerouted', 'rejected'].map((f) => <button key={f} className={`filter-btn ${filter === f ? 'active' : ''}`} onClick={() => setFilter(f)}>{f}</button>)}
+                </div>
+                <div className="expand-list">{logItems.length ? logItems.map((item) => (
+                  <div key={item.id} className="log-item"><div className="log-content">
+                    <div className="log-header"><span className="log-time">{new Date(item.event.timestamp).toLocaleString()}</span>
+                    <span className="log-event">{String(item.event.event || '').replace(/_/g, ' ')}</span>
+                    {item.event.fromAgent && item.event.toAgent && <span className="log-path">{item.event.fromAgent} → {item.event.toAgent}</span>}
+                    {item.event.decision && <span className={`log-decision ${item.event.decision}`}>{item.event.decision}</span>}</div>
+                    <div className="log-message" style={{ whiteSpace: 'normal' }}>{item.event.summary || item.event.message || ''}</div>
+                  </div></div>
+                )) : <p>No live events yet.</p>}</div>
+              </div>
+            )}
+            {route === 'history' && (
+              <div className="detail-card"><h2>Run History</h2>
+                <div className="expand-list">{historyItems.length ? historyItems.map((item) => (
+                  <div key={item.id} className="history-item"><div className="history-info">
+                    <span className="history-id">{item.run.runId}</span>
+                    <div className="history-meta" style={{ whiteSpace: 'normal' }}><span>{new Date(item.run.startedAt).toLocaleString()}</span><span>{item.run.repositoryPath}</span><span>{item.run.mode}</span>
+                    {item.run.counts && <span>solved {item.run.counts.solved} · planned {item.run.counts.planned} · PR {item.run.counts.proposed || 0} · extreme {item.run.counts.blocked} · remaining {item.run.counts.remaining}</span>}</div>
+                  </div><span className={`history-status ${item.run.finalStatus || 'running'}`}>{STATUS_LABELS[item.run.finalStatus] || item.run.finalStatus || 'running'}</span></div>
+                )) : <p>No runs recorded yet.</p>}</div>
+              </div>
+            )}
+            {route === 'report' && (
+              <div className="detail-card"><h2>Report &amp; Audio</h2>
+                {pipelineResult ? (<>
+                  <div className="meta-chips" style={{ marginBottom: '.7rem' }}>
+                    <span>Run <strong>{pipelineResult.runId || '—'}</strong></span>
+                    <span>Status <strong>{STATUS_LABELS[pipelineResult.status] || pipelineResult.status}</strong></span>
+                    <span>Mode <strong>{pipelineResult.mode || 'dry-run'}</strong></span>
+                    <span>Planned <strong>{pipelineResult.summary?.plannedChanges ?? pipelineResult.counts?.planned ?? 0}</strong></span>
+                    <span>Applied <strong>{pipelineResult.summary?.appliedChanges ?? pipelineResult.counts?.solved ?? 0}</strong></span>
+                    <span>PR <strong>{pipelineResult.pullRequest?.status || (pipelineResult.status === 'pr_ready' ? 'ready to propose' : '—')}</strong></span>
+                  </div>
+                  {pipelineResult.spokenSummary && <div className="spoken-summary" style={{ WebkitLineClamp: 'unset', marginBottom: '.7rem' }}>{pipelineResult.spokenSummary}</div>}
+                  <div className="audio-controls" style={{ marginBottom: '.7rem' }}>
+                    <button className="btn btn-primary" onClick={playAudio} disabled={audioPlaying || !pipelineResult.spokenSummary}>{audioPlaying ? 'Playing...' : 'Play Audio'}</button>
+                    <button className="btn btn-secondary" onClick={stopAudio} disabled={!audioPlaying}>Stop</button>
+                  </div>
+                  <pre className="report-content">{pipelineResult.markdown || pipelineResult.error || ''}</pre>
+                </>) : <p>Run Night Shift to generate a report.</p>}
+              </div>
+            )}
+            {route === 'decisions' && (
+              <div className="detail-card"><h2>Decisions / PR</h2>
+                <p style={{ marginBottom: '.7rem' }}>Approval is minimal: unknown commands are proposed in a pull request and the maintainer reviews before merging. Human approval is only for extreme risky commands. Agents never push to main and never merge.</p>
+                {decisionPanel ? (
+                  <div className="approval-card extreme">
+                    <p className="approval-title">Extreme case</p>
+                    <p><strong>npm run {decisionPanel.command}</strong> is risky. Nothing runs without you.</p>
+                    <div className="approval-actions">
+                      <button className="btn btn-secondary" onClick={() => handleDecision('deny')}>Deny</button>
+                      <button className="btn btn-primary" onClick={() => handleDecision('allow')}>Allow</button>
+                    </div>
+                  </div>
+                ) : <div className="approval-card"><p className="approval-title">No approval needed</p><p>PR review handles it.</p></div>}
+                <div className="meta-chips" style={{ marginTop: '.8rem' }}>
+                  <span>Latest status <strong>{STATUS_LABELS[status] || status}</strong></span>
+                  <span>Proposed in PR <strong>{pipelineResult?.summary?.proposeInPr ?? latest.counts.proposed ?? 0}</strong></span>
+                  <span>Extreme <strong>{pipelineResult?.summary?.extremeHumanApproval ?? latest.counts.blocked ?? 0}</strong></span>
+                  <span>PR <strong>{pipelineResult?.pullRequest?.prUrl || pipelineResult?.pullRequest?.status || '—'}</strong></span>
+                </div>
+                {(pipelineResult?.results?.triager?.tasks || []).length > 0 && (
+                  <div className="expand-list" style={{ marginTop: '.8rem' }}>
+                    {pipelineResult.results.triager.tasks.map((t) => (
+                      <div key={t.id} className="log-item"><div className="log-content">
+                        <div className="log-header"><span className="log-event">npm run {t.command}</span><span className="log-decision accepted">{t.decision}</span></div>
+                        <div className="log-message" style={{ whiteSpace: 'normal' }}>{t.proposedAction}</div>
+                      </div></div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {!['agents', 'logs', 'history', 'report', 'decisions'].includes(route) && (
+              <div className="detail-card"><h2>Page not found</h2><p><a href="#/overview">Go to overview</a></p></div>
+            )}
+          </section>
+        )}
+        </div>
+        {expanded && (
+          <div className="expand-overlay" role="dialog" aria-modal="true" aria-label={`Expanded ${expanded}`}>
+            <div className="expand-card">
+              <div className="expand-head"><strong>{expanded === 'report' ? 'Full report' : expanded === 'logs' ? 'Live Logs' : 'Run History'}</strong>
+                <button className="btn btn-secondary" onClick={() => setExpanded(null)}>Close</button></div>
+              {expanded === 'report' ? (
+                <pre className="report-content">{pipelineResult?.markdown || pipelineResult?.error || ''}</pre>
+              ) : expanded === 'logs' ? (
+                <div className="expand-list">{logItems.map((item) => (
+                  <div key={item.id} className="log-item"><div className="log-content">
+                    <div className="log-header"><span className="log-time">{new Date(item.event.timestamp).toLocaleTimeString()}</span>
+                    <span className="log-event">{String(item.event.event || '').replace(/_/g, ' ')}</span>
+                    {item.event.decision && <span className={`log-decision ${item.event.decision}`}>{item.event.decision}</span>}</div>
+                    <div className="log-message">{item.event.summary || item.event.message || ''}</div>
+                  </div></div>
+                ))}</div>
+              ) : (
+                <div className="expand-list">{historyItems.map((item) => (
+                  <div key={item.id} className="history-item"><div className="history-info">
+                    <span className="history-id">{item.run.runId}</span>
+                    <div className="history-meta"><span>{new Date(item.run.startedAt).toLocaleString()}</span><span>{item.run.repositoryPath}</span><span>{item.run.mode}</span></div>
+                  </div><span className={`history-status ${item.run.finalStatus || 'running'}`}>{STATUS_LABELS[item.run.finalStatus] || item.run.finalStatus || 'running'}</span></div>
+                ))}</div>
+              )}
+            </div>
+          </div>
+        )}
+        <footer className="footer"><span>Marigold — fixes your repo at night. Wake up to a PR.</span><a href="https://reactbits.dev" target="_blank" rel="noopener noreferrer">reactbits.dev</a></footer>
       </div>
     </div>
   )

@@ -60,7 +60,8 @@ export function reduceRunState(state, event) {
 
     case 'PIPELINE_RESULT': {
       const finalStatus = event.result.status;
-      const needsHuman = event.result.summary?.needsHuman > 0;
+      const extreme = (event.result.summary?.extremeHumanApproval ?? 0) > 0;
+      const extremeCommand = event.result.results?.triager?.tasks?.find((t) => t.decision === 'extreme_human_approval')?.command;
       return {
         ...state,
         status: finalStatus,
@@ -68,7 +69,7 @@ export function reduceRunState(state, event) {
         signalOrbState: 'idle',
         thoughtLineWorking: false,
         thoughtLineLabel: finalStatus === 'passed' ? 'Repository is clean' : 'Pipeline complete',
-        decisionPanel: needsHuman ? { command: event.result.summary.missingCommands[0] || 'demo', runId: event.result.runId } : null
+        decisionPanel: extreme ? { command: extremeCommand || event.result.summary.missingCommands[0], runId: event.result.runId } : null
       };
     }
 
@@ -105,11 +106,7 @@ export function filterLogs(events, filter) {
   return events.filter(e => e.decision === filter);
 }
 
-export const REPOSITORIES = [
-  { value: '.', label: '. (real Boring-Worker repo root)' },
-  { value: 'examples/sample-service', label: 'examples/sample-service (demo missing, blocked)' },
-  { value: 'examples/typo-service', label: 'examples/typo-service (tests to test typo, fix_pending)' }
-];
+export const DEFAULT_REPOSITORY = '.';
 
 export const AGENT_IDS = ['scout', 'triager', 'fixer', 'verifier', 'reporter'];
 
@@ -123,6 +120,8 @@ export function deriveAgentStates(events = [], result = null) {
       states[e.agent] = { status: 'running', label: 'Running', action: e.summary || 'Working', summary: e.summary || '' };
     } else if (e.event === 'agent_completed' || e.event === 'task_completed') {
       states[e.agent] = { status: 'done', label: 'Completed', action: e.summary || 'Completed', summary: e.summary || '' };
+    } else if (e.event === 'task_proposed') {
+      states[e.agent] = { status: 'done', label: 'PR ready', action: e.summary || 'Proposed in PR', summary: e.summary || '' };
     } else if (e.event === 'task_blocked') {
       states[e.agent] = { status: 'failed', label: 'Blocked', action: e.summary || 'Blocked', summary: e.summary || '' };
     } else if (e.event === 'agent_failed' || e.event === 'run_failed') {
@@ -134,7 +133,7 @@ export function deriveAgentStates(events = [], result = null) {
   if (result?.timeline) {
     for (const entry of result.timeline) {
       if (!states[entry.agent]) continue;
-      const done = ['completed', 'passed', 'no_action', 'dry_run', 'awaiting_human', 'blocked', 'fix_pending'].includes(entry.status);
+      const done = ['completed', 'passed', 'no_action', 'dry_run', 'awaiting_human', 'blocked', 'fix_pending', 'pr_ready'].includes(entry.status);
       states[entry.agent] = {
         status: entry.status === 'failed' ? 'failed' : done ? 'done' : states[entry.agent].status,
         label: entry.status === 'failed' ? 'Failed' : done ? 'Completed' : states[entry.agent].label,
@@ -159,7 +158,8 @@ export function latestRunSummary(events = [], runs = [], latestResult = null, co
   const counts = continuousState?.counts || (latestResult?.counts) || {
     solved: latestResult?.summary?.appliedChanges ?? 0,
     planned: latestResult?.summary?.plannedChanges ?? 0,
-    blocked: latestResult?.summary?.needsHuman ?? 0,
+    proposed: latestResult?.summary?.proposeInPr ?? 0,
+    blocked: latestResult?.summary?.extremeHumanApproval ?? 0,
     remaining: continuousState?.queue?.length ?? 0
   };
   return {

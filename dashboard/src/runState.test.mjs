@@ -43,18 +43,20 @@ test('DECISION: rejected labels connector Rejected', () => {
   assert.strictEqual(state.decisionLabels['fixer-verifier'], 'rejected');
 });
 
-test('PIPELINE_RESULT: blocked shows AgentGate and enables decisionPanel', () => {
+test('PIPELINE_RESULT: extreme blocked shows decisionPanel; pr_ready does not', () => {
   let state = initialRunState();
   const mockResult = {
     status: 'blocked',
     runId: 'test-run-123',
-    summary: { needsHuman: 1, missingCommands: ['demo'] }
+    summary: { extremeHumanApproval: 1, proposeInPr: 1, missingCommands: ['deploy', 'demo'] }, results: { triager: { tasks: [{ command: 'deploy', decision: 'extreme_human_approval' }] } }
   };
   state = reduceRunState(state, { type: 'PIPELINE_RESULT', result: mockResult });
   assert.strictEqual(state.status, 'blocked');
   assert.strictEqual(state.signalOrbState, 'idle');
   assert.notStrictEqual(state.decisionPanel, null);
-  assert.strictEqual(state.decisionPanel.command, 'demo');
+  assert.strictEqual(state.decisionPanel.command, 'deploy');
+  const prState = reduceRunState(initialRunState(), { type: 'PIPELINE_RESULT', result: { status: 'pr_ready', runId: 'r2', summary: { proposeInPr: 1, extremeHumanApproval: 0, missingCommands: ['demo'] } } });
+  assert.strictEqual(prState.decisionPanel, null);
 });
 
 test('PIPELINE_RESULT: fix_pending status', () => {

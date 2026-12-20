@@ -13,7 +13,7 @@ async function createTempRepo(files) {
   return tempDir;
 }
 
-test('verifyRepository: sample-service style demo task returns blocked', async () => {
+test('verifyRepository: sample-service style demo task returns pr_ready, no human gate', async () => {
   const tempDir = await createTempRepo({
     'README.md': 'Use npm run dev and npm run demo.',
     'package.json': JSON.stringify({ scripts: { dev: 'node index.js', test: 'node --test' } })
@@ -22,17 +22,19 @@ test('verifyRepository: sample-service style demo task returns blocked', async (
   const result = await verifyRepository(tempDir, false);
   
   assert.strictEqual(result.agent, 'verifier');
-  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.status, 'pr_ready');
   assert.strictEqual(result.repositoryPath, tempDir);
   assert.strictEqual(result.checks.readmeCommandsExist, false);
   assert.strictEqual(result.checks.safeFixPending, false);
-  assert.strictEqual(result.checks.humanDecisionRequired, true);
+  assert.strictEqual(result.checks.humanDecisionRequired, false);
+  assert.strictEqual(result.checks.prProposalPending, true);
   assert.strictEqual(result.checks.tests.status, 'not_run');
   assert.strictEqual(result.missingCommands.length, 1);
   assert.strictEqual(result.missingCommands[0], 'demo');
-  assert.strictEqual(result.summary.needsHuman, 1);
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.strictEqual(result.summary.needsHuman, 0);
   assert.strictEqual(result.summary.safeAutoFix, 0);
-  assert.ok(result.message.includes('blocked'));
+  assert.ok(result.message.includes('pull request'));
   assert.ok(result.message.includes('demo'));
   
   await fs.rm(tempDir, { recursive: true, force: true });
@@ -216,8 +218,8 @@ test('verifyRepository: multiple missing commands with mixed decisions', async (
   
   const result = await verifyRepository(tempDir, false);
   
-  // tests -> safe_auto_fix, demo -> needs_human, deploy -> needs_human (risky)
-  // Overall status should be blocked because of needs_human
+  // tests -> safe_auto_fix, demo -> propose_in_pr, deploy -> extreme_human_approval
+  // Overall blocked only because of the extreme risky command
   assert.strictEqual(result.status, 'blocked');
   assert.strictEqual(result.checks.humanDecisionRequired, true);
   assert.strictEqual(result.checks.safeFixPending, true);

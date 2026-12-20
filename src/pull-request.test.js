@@ -1,0 +1,95 @@
+import test from 'node:test';
+import assert from 'node:assert';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { runPipeline } from './pipeline.js';
+import { runContinuous } from './continuous.js';
+
+const git = (args, cwd) => new Promise((resolve, reject) => {
+  execFile('git', args, { cwd }, (e, stdout, stderr) => e ? reject(new Error(stderr || e.message)) : resolve(String(stdout).trim()));
+});
+
+async function gitRepo(readme, scripts) {
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), 'pr-test-'));
+  const dir = path.join(base, 'repo');
+  const remote = path.join(base, 'remote.git');
+  await fs.mkdir(dir);
+  await git(['init', '--bare', remote], base);
+  await git(['init', '-b', 'main'], dir);
+  await git(['config', 'user.email', 'test@example.com'], dir);
+  await git(['config', 'user.name', 'Night Shift Test'], dir);
+  await fs.writeFile(path.join(dir, 'README.md'), readme);
+  await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ scripts }));
+  await git(['add', '.'], dir);
+  await git(['commit', '-m', 'init'], dir);
+  await git(['remote', 'add', 'origin', remote], dir);
+  await git(['push', '-u', 'origin', 'main'], dir);
+  // Mock gh: records args, prints a PR URL.
+  const ghLog = path.join(base, 'gh.log');
+  const gh = path.join(base, 'fake-gh.sh');
+  await fs.writeFile(gh, `#!/bin/sh\necho "$@" >> "${ghLog}"\necho "https://github.com/example/repo/pull/1"\n`, { mode: 0o755 });
+  return { base, dir, remote, gh, ghLog };
+}
+
+test('PR mode: typo fix lands on nightshift branch, PR created, main untouched', async () => {
+  const t = await gitRepo('Use npm run tests.', { test: 'node --test' });
+  const result = await runPipeline(t.dir, { createPr: true, ghCommand: t.gh, logDir: path.join(t.base, 'logs') });
+  assert.strictEqual(result.status, 'passed');
+  assert.strictEqual(result.pullRequest.status, 'pr_created');
+  assert.ok(result.pullRequest.branch.startsWith('nightshift/'));
+  assert.strictEqual(await git(['rev-parse', '--abbrev-ref', 'HEAD'], t.dir), 'main');
+  assert.ok((await fs.readFile(path.join(t.dir, 'README.md'), 'utf8')).includes('npm run tests'), 'main README unchanged');
+  const branchReadme = await git(['show', `${result.pullRequest.branch}:README.md`], t.dir);
+  assert.ok(branchReadme.includes('npm run test') && !branchReadme.includes('npm run tests'));
+  const ghArgs = await fs.readFile(t.ghLog, 'utf8');
+  assert.ok(ghArgs.includes('pr create') && ghArgs.includes(result.pullRequest.branch));
+  await fs.rm(t.base, { recursive: true, force: true });
+});
+
+test('PR mode: unknown demo proposed in PR with report file, not blocked, no invented script', async () => {
+  const t = await gitRepo('Use npm run demo.', { dev: 'node index.js' });
+  const result = await runPipeline(t.dir, { createPr: true, ghCommand: t.gh, logDir: path.join(t.base, 'logs') });
+  assert.strictEqual(result.status, 'pr_ready');
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.strictEqual(result.summary.needsHuman, 0);
+  assert.strictEqual(result.pullRequest.status, 'pr_created');
+  const report = await git(['show', `${result.pullRequest.branch}:nightshift-report.md`], t.dir);
+  assert.ok(report.includes('propose_in_pr'));
+  const pkg = await git(['show', `${result.pullRequest.branch}:package.json`], t.dir);
+  assert.ok(!pkg.includes('demo'), 'no demo script invented');
+  await fs.rm(t.base, { recursive: true, force: true });
+});
+
+test('PR mode: gh unavailable keeps branch/commit local with exact command', async () => {
+  const t = await gitRepo('Use npm run tests.', { test: 'node --test' });
+  const result = await runPipeline(t.dir, { createPr: true, ghCommand: path.join(t.base, 'no-such-gh'), logDir: path.join(t.base, 'logs') });
+  assert.strictEqual(result.pullRequest.status, 'branch_pushed_pr_pending');
+  assert.ok(result.pullRequest.command.includes('pr create'));
+  assert.ok(result.pullRequest.commit);
+  await fs.rm(t.base, { recursive: true, force: true });
+});
+
+test('continuous PR mode: safe typo solved on branch, PR created once', async () => {
+  const t = await gitRepo('Use npm run tests.', { test: 'node --test' });
+  const result = await runContinuous({
+    repositoryPath: t.dir, createPr: true, ghCommand: t.gh, durationMs: 0, quiet: true,
+    runsDir: path.join(t.base, 'runs'), logsDir: path.join(t.base, 'logs')
+  });
+  assert.strictEqual(result.status, 'passed');
+  assert.strictEqual(result.counts.solved, 1);
+  assert.strictEqual(result.pullRequest.status, 'pr_created');
+  assert.strictEqual(await git(['rev-parse', '--abbrev-ref', 'HEAD'], t.dir), 'main');
+  await fs.rm(t.base, { recursive: true, force: true });
+});
+
+test('extreme risky command is the only human gate', async () => {
+  const t = await gitRepo('Use npm run deploy and npm run demo.', { dev: 'x' });
+  const result = await runPipeline(t.dir, { logDir: path.join(t.base, 'logs') });
+  assert.strictEqual(result.status, 'blocked');
+  assert.strictEqual(result.summary.extremeHumanApproval, 1);
+  assert.strictEqual(result.summary.proposeInPr, 1);
+  assert.ok(result.spokenSummary.includes('Extreme case'));
+  await fs.rm(t.base, { recursive: true, force: true });
+});

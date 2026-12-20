@@ -41,12 +41,13 @@ test('continuous: multiple safe typos solved one by one with apply-safe, passed'
   await fs.rm(t.dir, { recursive: true, force: true });
 });
 
-test('continuous: mixed safe + needs_human solves safe, blocks human, continues', async () => {
+test('continuous: mixed safe + unknown + risky: solves safe, proposes unknown in PR, blocks only extreme', async () => {
   const t = await tempRepo('Run npm run demo and npm run tests and npm run deploy.', { test: 'x' });
   const result = await runContinuous(opts(t, { applySafe: true }));
   assert.strictEqual(result.status, 'blocked');
   assert.strictEqual(result.counts.solved, 1);
-  assert.strictEqual(result.counts.blocked, 2);
+  assert.strictEqual(result.counts.proposed, 1);
+  assert.strictEqual(result.counts.blocked, 1);
   const readme = await fs.readFile(path.join(t.dir, 'README.md'), 'utf8');
   assert.ok(readme.includes('npm run test'));
   assert.ok(readme.includes('npm run demo') && readme.includes('npm run deploy'));
@@ -102,7 +103,7 @@ test('continuous: watch reacts immediately to README change and solves it', asyn
 test('continuous: root dot dry-run short test is truthful, never failed', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'continuous-root-'));
   const result = await runContinuous({ repositoryPath: '.', durationMs: 0, quiet: true, runsDir: path.join(tmp, 'runs'), logsDir: path.join(tmp, 'logs') });
-  assert.ok(['passed', 'blocked', 'fix_pending'].includes(result.status), result.status);
+  assert.ok(['passed', 'blocked', 'fix_pending', 'pr_ready'].includes(result.status), result.status);
   await fs.rm(tmp, { recursive: true, force: true });
 });
 

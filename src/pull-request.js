@@ -1,0 +1,150 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+/**
+ * Pull-request mode. Agents never push to main and never merge.
+ * Safe fixes land on a nightshift/<runId> branch; the maintainer
+ * reviews the PR before merging, so human approval is only needed
+ * for extreme risky commands (handled by Triager, not here).
+ */
+
+function run(command, args, cwd) {
+  return new Promise((resolve) => {
+    execFile(command, args, { cwd, timeout: 120000 }, (error, stdout, stderr) => {
+      resolve({
+        ok: !error,
+        code: error?.code ?? 0,
+        stdout: String(stdout || '').trim(),
+        stderr: String(stderr || error?.message || '').trim()
+      });
+    });
+  });
+}
+
+export function prBranchName(runId) {
+  const safe = String(runId || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '-');
+  return `nightshift/${safe}`;
+}
+
+async function gitRoot(repositoryPath) {
+  const res = await run('git', ['rev-parse', '--show-toplevel'], path.resolve(repositoryPath));
+  return res.ok && res.stdout ? res.stdout : null;
+}
+
+/** Create/checkout the nightshift branch. Returns context or a prepared-failure. */
+export async function preparePrBranch(repositoryPath, runId) {
+  const root = await gitRoot(repositoryPath);
+  if (!root) return { ok: false, status: 'not_a_git_repo', error: `'${repositoryPath}' is not inside a git repository; PR branch not created.` };
+  const branch = prBranchName(runId);
+  if (branch === 'main' || branch === 'master') return { ok: false, status: 'refused_main', error: 'Refusing to work on main.' };
+  const current = await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], root);
+  const originalBranch = current.ok ? current.stdout : null;
+  if (originalBranch === branch) return { ok: true, root, branch, originalBranch, reused: true };
+  const exists = await run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], root);
+  const checkout = exists.ok
+    ? await run('git', ['checkout', branch], root)
+    : await run('git', ['checkout', '-b', branch], root);
+  if (!checkout.ok) return { ok: false, status: 'branch_failed', root, branch, originalBranch, error: checkout.stderr };
+  return { ok: true, root, branch, originalBranch, reused: exists.ok };
+}
+
+export function buildPrBody({ runId, status, summary = {}, markdown = '', tasks = [] }) {
+  const proposed = tasks.filter((t) => t.decision === 'propose_in_pr');
+  const extreme = tasks.filter((t) => t.decision === 'extreme_human_approval');
+  const lines = [
+    '## Night Shift proposal',
+    '',
+    `Run: \`${runId}\` · Status: \`${status}\``,
+    '',
+    'Agents never push to main. This PR is the review gate: maintainer, please check before merging.',
+    ''
+  ];
+  if (proposed.length) {
+    lines.push('### Proposed for maintainer (no script invented)', '');
+    for (const t of proposed) lines.push(`- \`npm run ${t.command}\` is in the README but missing from package.json. ${t.suggestion || 'Add the real script, point README to an existing script, or remove the line before merging.'}`);
+    lines.push('');
+  }
+  if (extreme.length) {
+    lines.push('### Extreme case — human approval required', '');
+    for (const t of extreme) lines.push(`- \`npm run ${t.command}\` is risky/destructive. Nothing was auto-fixed or run. A human must approve any change.`);
+    lines.push('');
+  }
+  lines.push(
+    `Safe fixes planned: ${summary.plannedChanges ?? summary.planned ?? 0} · applied on this branch: ${summary.appliedChanges ?? summary.solved ?? 0}`,
+    '',
+    '### Report',
+    '',
+    markdown || '_No report body._',
+    ''
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Commit branch changes (README safe fix and/or report file), push the
+ * branch, and create the PR with gh when available. If gh or the push
+ * is unavailable, the branch/commit stay local and exact commands are
+ * returned. Never pushes main, never merges.
+ */
+export async function finalizePullRequest(context, options = {}) {
+  const { root, branch, originalBranch } = context;
+  const title = options.title || 'Night Shift: README maintenance proposal';
+  const body = options.body || '';
+  const bodyDir = options.bodyDir || path.join(root, 'runs', String(options.runId || 'pr'));
+  await fs.mkdir(bodyDir, { recursive: true }).catch(() => {});
+  const bodyPath = path.join(bodyDir, 'pr-body.md');
+  await fs.writeFile(bodyPath, body, 'utf8').catch(() => {});
+
+  const restore = async () => {
+    if (originalBranch && originalBranch !== branch) await run('git', ['checkout', originalBranch], root);
+  };
+
+  const statusRes = await run('git', ['status', '--porcelain'], root);
+  const changed = statusRes.stdout ? statusRes.stdout.split('\n').filter(Boolean) : [];
+  let commit = null;
+  if (changed.length) {
+    const files = (options.files && options.files.length)
+      ? options.files
+      : changed.map((line) => line.slice(3).trim()).filter((f) => !f.startsWith('runs/') && !f.startsWith('logs/'));
+    if (files.length) {
+      await run('git', ['add', '--', ...files], root);
+      const commitRes = await run('git', ['commit', '-m', title], root);
+      if (!commitRes.ok && !/nothing to commit/i.test(commitRes.stdout + commitRes.stderr)) {
+        await restore();
+        return { status: 'commit_failed', branch, bodyPath, title, error: commitRes.stderr || commitRes.stdout };
+      }
+      const head = await run('git', ['rev-parse', '--short', 'HEAD'], root);
+      commit = head.ok ? head.stdout : null;
+    }
+  }
+
+  const ahead = await run('git', ['rev-list', '--count', `${originalBranch || 'HEAD'}..${branch}`], root).catch(() => null);
+  const hasCommits = commit || (ahead?.ok && Number(ahead.stdout) > 0);
+  if (!hasCommits) {
+    await restore();
+    return { status: 'no_changes', branch, commit: null, bodyPath, title, message: 'Nothing to propose: no safe fix and no report file. No PR created.' };
+  }
+
+  const ghCommand = options.ghCommand || process.env.NIGHTSHIFT_GH_COMMAND || 'gh';
+  const push = await run('git', ['push', '-u', 'origin', branch], root);
+  if (!push.ok) {
+    await restore();
+    return {
+      status: 'branch_prepared', branch, commit, bodyPath, title,
+      error: `Branch push failed: ${push.stderr}`,
+      command: `git push -u origin ${branch} && ${ghCommand} pr create --head ${branch} --title "${title}" --body-file ${bodyPath}`
+    };
+  }
+  const pr = await run(ghCommand, ['pr', 'create', '--head', branch, '--title', title, '--body-file', bodyPath], root);
+  await restore();
+  if (!pr.ok) {
+    return {
+      status: 'branch_pushed_pr_pending', branch, commit, bodyPath, title,
+      error: `gh pr create failed: ${pr.stderr}`,
+      command: `${ghCommand} pr create --head ${branch} --title "${title}" --body-file ${bodyPath}`
+    };
+  }
+  const prUrl = (pr.stdout.match(/https?:\/\/\S+/) || [pr.stdout])[0];
+  return { status: 'pr_created', branch, commit, bodyPath, title, prUrl };
+}
