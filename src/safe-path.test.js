@@ -45,3 +45,10 @@ test('safe-path: log redaction removes secrets and home paths', () => {
   assert.ok(!out.includes('/home/raj'));
   assert.ok(!out.includes('Users\\raj'));
 });
+
+test('safe-path: log redaction keeps task event names intact', () => {
+  assert.equal(redactForLog('task_started - Task tests: safe_auto_fix.'), 'task_started - Task tests: safe_auto_fix.');
+  assert.equal(redactForLog('task_completed - Solved.'), 'task_completed - Solved.');
+  const secret = 'sk-' + 'a'.repeat(20);
+  assert.ok(!redactForLog(`key ${secret} end`).includes(secret));
+});

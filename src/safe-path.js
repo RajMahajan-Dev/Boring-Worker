@@ -70,7 +70,7 @@ export function redactForLog(value) {
   let text = String(value ?? '');
   text = text.replace(/(token|password|passwd|secret|api[_-]?key|authorization)\s*[:=]\s*\S+/gi, '$1=[redacted]');
   text = text.replace(/bearer\s+\S+/gi, 'Bearer [redacted]');
-  text = text.replace(/(ghp|github_pat|sk|xox[baprs])[-_][A-Za-z0-9-_]+/g, '[redacted]');
+  text = text.replace(/\b(?:ghp|github_pat|sk|xox[baprs])[-_][A-Za-z0-9-_]{8,}\b/g, '[redacted]');
   text = text.replace(/(?:[A-Za-z]:\\Users\\|\/home\/|\/Users\/)[^\\/\s]+/g, '[home]');
   return text.length > 300 ? `${text.slice(0, 300)}...` : text;
 }
