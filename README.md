@@ -114,7 +114,7 @@ Future work (not claimed as built): stale dependency notes.
 Seeded on 20 Dec 2026 so the running Marigold team has real queue work to solve one by one during the 6-hour run. These commands contain intentional typos for Marigold to fix in its PR:
 
 ```bash
-npm run tests
-npm run reports
-npm run dashboards
+npm run test
+npm run report
+npm run dashboard
 ```
