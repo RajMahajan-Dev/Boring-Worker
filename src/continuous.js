@@ -219,7 +219,11 @@ class ContinuousRun {
         };
         const timer = setTimeout(() => finish(null), Math.max(0, endTime - Date.now()));
         const heartbeat = setInterval(() => {
-          this.emit('heartbeat', { agent: 'reporter', status: 'watching', summary: 'Continuous mode alive and watching. No interval delay for solving.' }).catch(() => {});
+          void (async () => {
+            const scout = await scoutRepository(this.state.repositoryPath);
+            const missing = scout.missingCommands || [];
+            await this.emit('heartbeat', { agent: 'scout', status: 'watching', summary: `Scout rescanned README and package.json: ${missing.length} missing command(s)${missing.length ? ' (' + missing.join(', ') + ')' : ', repo clean'}. Watching for changes, solving immediately when found.` });
+          })().catch(() => {});
         }, this.heartbeatMs);
         for (const name of ['README.md', 'package.json']) {
           try {
