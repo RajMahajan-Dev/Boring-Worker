@@ -8,6 +8,7 @@ import { SpotlightCard } from './components/SpotlightCard'
 import TiltedCard, { TiltedCardLayer } from './components/TiltedCard'
 import AnimatedThemeToggler from './components/AnimatedThemeToggler'
 import RubberSegment from './components/RubberSegment'
+import ActivityRibbon from './components/ActivityRibbon'
 const LiquidChrome = lazy(() => import('./components/LiquidChrome'))
 const AnimatedContent = lazy(() => import('./components/AnimatedContent'))
 import { DEFAULT_REPOSITORY, deriveAgentStates, decisionLabelsFromEvents, latestRunSummary, filterLogs, deriveRepoStatus, deriveFlowState, deriveInsights } from './runState.js'
@@ -69,40 +70,18 @@ const Panel = memo(function Panel({ title, children, full = false, action = null
 })
 
 
-const FLOW_NODES = [
-  { id: 'heartbeat', name: 'Heartbeat', sub: 'checks origin' },
-  { id: 'router', name: 'Marigold Router', sub: 'dispatches one by one' },
-  { id: 'scout', name: 'Scout', sub: 'finds drift' },
-  { id: 'triager', name: 'Triager', sub: 'AI classifies' },
-  { id: 'fixer', name: 'Fixer', sub: 'safe fix only' },
-  { id: 'verifier', name: 'Verifier', sub: 'rechecks truth' },
-  { id: 'reporter', name: 'Reporter', sub: 'morning story' },
-  { id: 'pr', name: 'PR', sub: 'maintainer reviews' }
-]
-
-function HeartbeatFlow({ flow }) {
-  const activeIdx = FLOW_NODES.findIndex((n) => n.id === flow.active)
+function MapHeartbeat({ flow }) {
   return (
-    <div className={`heartbeat-flow ${flow.dispatching ? 'dispatching' : 'idle'}`} aria-label="Heartbeat to Router to agents flow">
-      {FLOW_NODES.map((node, i) => (
-        <React.Fragment key={node.id}>
-          {i > 0 && (
-            <span className={`flow-link ${i <= activeIdx ? 'lit' : ''}`} aria-hidden="true">
-              <span key={flow.lastEvent?.timestamp || 'idle'} className="flow-pulse" style={{ animationDelay: `${i * 0.12}s` }} />
-            </span>
-          )}
-          <div className={`flow-node ${node.id === flow.active ? 'active' : ''} ${node.id === 'heartbeat' ? 'heartbeat-node' : ''} ${node.id === 'router' ? 'router-node' : ''}`}>
-            {node.id === 'heartbeat' && <span className="heartbeat-ring" aria-hidden="true" />}
-            <strong>{node.name}</strong>
-            <span>{node.sub}</span>
-          </div>
-        </React.Fragment>
-      ))}
-      <p className="flow-caption">
-        {flow.lastEvent
-          ? `Last real event: ${String(flow.lastEvent.event).replace(/_/g, ' ')} · ${new Date(flow.lastEvent.timestamp).toLocaleTimeString()}${flow.lastHeartbeat ? ` · last heartbeat ${new Date(flow.lastHeartbeat).toLocaleTimeString()}` : ''}`
-          : 'Idle pulse. Start Continuous Mode; every heartbeat, sync, AI thought and task will light this path.'}
-      </p>
+    <div className="map-heartbeat" aria-label="Heartbeat pulse into Marigold router">
+      <span className="map-heartbeat-node">
+        <span className="map-heartbeat-ring" aria-hidden="true" />
+        <strong>Heartbeat</strong>
+        <span>{flow.lastHeartbeat ? new Date(flow.lastHeartbeat).toLocaleTimeString() : 'waiting'}</span>
+      </span>
+      <span className="map-heartbeat-wire" aria-hidden="true">
+        {flow.lastHeartbeat && <span key={flow.lastHeartbeat} className="map-heartbeat-pulse" />}
+      </span>
+      <span className="map-router-node"><strong>Marigold Router</strong><span>dispatches agents</span></span>
     </div>
   )
 }
@@ -119,17 +98,11 @@ function InsightsChart({ insights }) {
   return (
     <div className="insights">
       {pts.length > 1 ? (
-        <svg className="insights-chart" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Tasks solved, heartbeat checks and queue over time">
-          {[0.25, 0.5, 0.75, 1].map((f) => <line key={f} x1={PAD} x2={W - PAD} y1={H - PAD - f * (H - PAD * 2)} y2={H - PAD - f * (H - PAD * 2)} className="chart-grid" />)}
-          <polyline points={line('heartbeats')} className="chart-line heartbeats" />
-          <polyline points={line('queue')} className="chart-line queue" />
-          <polyline points={line('solved')} className="chart-line solved" />
-          {pts.map((p, i) => { const [x, y] = xy(p, 'solved'); return <circle key={i} cx={x} cy={y} r="3.5" className="chart-dot" /> })}
-          <text x={PAD} y={H - 6} className="chart-label">{new Date(minT).toLocaleTimeString()}</text>
-          <text x={W - PAD} y={H - 6} textAnchor="end" className="chart-label">{new Date(maxT).toLocaleTimeString()}</text>
-        </svg>
+        <div className="insights-ribbons">
+          <ActivityRibbon data={pts.map((p) => ({ label: new Date(p.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), value: p.heartbeats }))} label="Heartbeat checks" unit="checks" color="#e879f9" width="100%" height={130} />
+          <ActivityRibbon data={pts.map((p) => ({ label: new Date(p.t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), value: p.solved }))} label="Tasks solved" unit="tasks" color="#4ade80" width="100%" height={130} />
+        </div>
       ) : <p className="empty-state">Graph appears from real heartbeat/task events once Continuous Mode runs.</p>}
-      <div className="chart-legend"><span className="lg solved">Tasks solved</span><span className="lg heartbeats">Heartbeat checks</span><span className="lg queue">Queue</span></div>
       <div className="insight-stats">
         <div><span>Last sync</span><strong>{insights.lastSync ? new Date(insights.lastSync).toLocaleTimeString() : '—'}</strong></div>
         <div><span>Commits pulled</span><strong>{insights.commitsPulled}</strong></div>
@@ -179,32 +152,17 @@ function humanLine(e) {
 function cap(v) { return v ? v.charAt(0).toUpperCase() + v.slice(1) : 'Router' }
 function short(v) { const t = String(v || ''); return t.length > 90 ? `${t.slice(0, 90)}…` : t }
 
-function LiveActivity({ events }) {
-  const last = events.slice(-6)
+function LiveActivity({ events, theme }) {
+  const items = events.slice(-6).reverse().map((e, i) => {
+    const line = humanLine(e)
+    return { id: `${e.timestamp}-${i}`, title: line.text, meta: new Date(e.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
+  })
+  if (!items.length) return <p className="live-text">Quiet for now. Start Continuous Mode and Marigold will narrate here, simply.</p>
   return (
-    <a className="live-activity" href="#/logs" aria-label="Open full live logs">
-      {last.length ? (<>
-        <span className="petal-line" aria-hidden="true">
-          {last.map((e, i) => {
-            const line = humanLine(e)
-            return <span key={`${e.timestamp}-${i}`} className={`petal ${i === last.length - 1 ? 'latest' : ''}`} style={{ '--petal': AGENT_DOT[line.who] || '#ffd23f' }} title={line.text} />
-          })}
-        </span>
-        <span className="live-lines">
-          {last.slice(-3).map((e, i) => {
-            const line = humanLine(e)
-            return (
-              <span key={`${e.timestamp}-l${i}`} className="live-line">
-                <span className="live-dot" style={{ background: AGENT_DOT[line.who] || '#ffd23f' }} />
-                <span className="live-text">{line.text}</span>
-                <span className="live-time">{new Date(e.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-              </span>
-            )
-          })}
-        </span>
-        <span className="live-more">Full logs →</span>
-      </>) : <span className="live-text">Quiet for now. Start Continuous Mode and Marigold will narrate here, simply.</span>}
-    </a>
+    <div>
+      <AnimatedList items={items} theme={theme} maxHeight="340px" width="100%" />
+      <a className="live-more" href="#/logs">Full logs →</a>
+    </div>
   )
 }
 
@@ -419,16 +377,13 @@ export default function App() {
         </section>
 
         <main className="main-content">
-          <Panel theme={theme} title="Heartbeat → Router → Agents" full spotlight="#ffd23f">
-            <HeartbeatFlow flow={flow} />
-          </Panel>
-
           <Panel theme={theme} title="Insights" full spotlight="#7fe0a8">
             <InsightsChart insights={insights} />
           </Panel>
 
           <Panel theme={theme} title="Live Communication Map" full spotlight="#d8c2ff" detailsHref="#/agents">
             <div className="communication-map">
+              <MapHeartbeat flow={flow} />
               <AgentRelay agents={AGENTS.map((a) => ({ id: a.id, name: a.name, color: a.color, task: `${agentStates[a.id].label} — ${a.about}` }))} value={activeAgent} label="Marigold" width={1040} spacing={14} duration={720} showTasks colored onChange={setSelectedAgent} />
               <p className="relay-detail">{(() => { const a = AGENTS.find((x) => x.id === (selectedAgent || activeAgent)); return `${a.name}: ${a.about} Current: ${agentStates[a.id].action}` })()}</p>
               {Object.entries(decisionLabels).filter(([, v]) => v).length > 0 && (
@@ -442,7 +397,7 @@ export default function App() {
           </Panel>
 
           <Panel theme={theme} title="Live Activity" detailsHref="#/logs">
-            <LiveActivity events={liveEvents} />
+            <LiveActivity events={liveEvents} theme={theme} />
           </Panel>
 
           {decisionPanel && (

@@ -155,3 +155,38 @@ test('continuous: AI chain per task, heartbeat never calls AI', async () => {
   assert.ok(result.markdown.includes('AI agent thoughts'));
   await fs.rm(dir, { recursive: true, force: true });
 });
+
+test('ai-brain required: warmup keep_alive, slow Ollama retries with ai_waiting then succeeds', async () => {
+  let chats = 0; const waiting = []; let warmBody = null;
+  const brain = createAiBrain({ ai: 'ollama', aiRetryDelayMs: 1, aiMaxWaitMs: 5000, fetchImpl: async (url, init) => {
+    if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [{ name: 'qwen2.5:3b' }] }) };
+    if (url.endsWith('/api/generate')) { warmBody = JSON.parse(init.body); return { ok: true, json: async () => ({}) }; }
+    chats++;
+    if (chats < 3) throw new Error('slow cold start');
+    const body = JSON.parse(init.body);
+    assert.strictEqual(body.keep_alive, '30m');
+    return jsonResponse({ thought: 'finally thought', decision: 'safe_auto_fix', confidence: 0.9 });
+  } });
+  assert.strictEqual(brain.required, true);
+  assert.strictEqual(await brain.ensure(), true);
+  assert.strictEqual(warmBody.keep_alive, '30m');
+  const thoughts = [];
+  const { collectThought } = await import('./ai-brain.js');
+  const entry = await collectThought(brain, thoughts, { agent: 'scout', task: 't', context: {} }, async (e) => waiting.push(e));
+  assert.strictEqual(entry.thought, 'finally thought');
+  assert.strictEqual(chats, 3);
+  assert.ok(waiting.filter((e) => e.type === 'ai_waiting').length >= 2);
+  assert.ok(waiting.some((e) => e.type === 'ai_thought' && e.agent === 'scout'));
+});
+
+test('ai-brain required: truly unavailable blocks task, README never edited by fallback', async () => {
+  const dir = await tempRepo('Run npm run tests.', { test: 'x' });
+  const brain = createAiBrain({ ai: 'ollama', aiRetryDelayMs: 1, aiMaxWaitMs: 20, aiHealthTimeoutMs: 10,
+    fetchImpl: async () => { throw new Error('refused'); } });
+  const events = [];
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs'), onEvent: (e) => events.push(e) });
+  assert.strictEqual(result.status, 'failed');
+  assert.ok(events.some((e) => e.event === 'ai_waiting'));
+  assert.strictEqual(await fs.readFile(path.join(dir, 'README.md'), 'utf8'), 'Run npm run tests.');
+  await fs.rm(dir, { recursive: true, force: true });
+});

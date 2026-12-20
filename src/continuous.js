@@ -169,10 +169,12 @@ class ContinuousRun {
       return;
     }
     if (typeof this.brain.ensure === 'function') {
-      const available = await this.brain.ensure();
+      const available = await this.brain.ensure(async (evt) => {
+        await this.emit('ai_waiting', { status: 'waiting', summary: `AI waiting for Ollama warmup (attempt ${evt.attempt}): ${evt.reason}` });
+      });
       this.state.aiStatus = this.aiStatus();
-      await this.emit(available ? 'ai_available' : 'ai_unavailable', { status: available ? 'available' : 'fallback',
-        summary: available ? `Ollama AI brain ready: ${this.brain.model} at ${this.brain.host}. Agents hand thoughts to each other.` : `AI unavailable, deterministic fallback: ${this.brain.unavailableReason}` });
+      await this.emit(available ? 'ai_available' : this.brain.required ? 'ai_waiting' : 'ai_unavailable', { status: available ? 'available' : this.brain.required ? 'waiting' : 'fallback',
+        summary: available ? `Ollama AI brain ready: ${this.brain.model} at ${this.brain.host}. Agents hand thoughts to each other.` : this.brain.required ? `AI waiting: ${this.brain.unavailableReason}. Tasks block until Ollama responds; no deterministic fallback.` : `AI unavailable, deterministic fallback: ${this.brain.unavailableReason}` });
     }
   }
 
@@ -181,6 +183,8 @@ class ContinuousRun {
       if (evt.type === 'ai_thought') {
         await this.emit('ai_thought', { agent, status: evt.decision || 'thought', aiThought: evt.thought, model: evt.model, decision: evt.decision,
           summary: `${agent} AI thought (${evt.model}): ${evt.thought}` });
+      } else if (evt.type === 'ai_waiting') {
+        await this.emit('ai_waiting', { agent, status: 'waiting', summary: `AI waiting for Ollama (${agent}, attempt ${evt.attempt || 'final'}): ${evt.reason}. No deterministic fallback.` });
       } else {
         await this.emit('ai_unavailable', { agent, status: 'fallback', summary: `AI unavailable, deterministic fallback: ${evt.reason}` });
       }

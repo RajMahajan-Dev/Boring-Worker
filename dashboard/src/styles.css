@@ -342,34 +342,29 @@ html[data-theme='light'] .filter-btn.active { background: var(--gold); color: #3
 .repo-status.extreme strong { color: var(--bad); }
 @keyframes statusPulse { 0%, 100% { opacity: 1; } 50% { opacity: .55; } }
 
-/* Heartbeat -> Router -> agents flow */
-.heartbeat-flow { display: flex; flex-wrap: wrap; align-items: stretch; gap: .35rem; }
-.flow-node {
-  position: relative; flex: 1 1 105px; min-width: 100px; text-align: center;
-  padding: .8rem .5rem; border-radius: 16px; border: 1px solid var(--border);
-  background: var(--glass-soft); transition: box-shadow .3s ease, border-color .3s ease, transform .3s ease;
+/* Heartbeat inside Live Communication Map */
+.map-heartbeat { display: flex; align-items: center; gap: .6rem; align-self: flex-start; }
+.map-heartbeat-node, .map-router-node {
+  position: relative; text-align: center; padding: .55rem .9rem; border-radius: 14px;
+  border: 1px solid var(--border); background: var(--glass-soft); color: var(--ink);
 }
-.flow-node strong { display: block; font-size: 1rem; }
-.flow-node span { display: block; font-size: .82rem; color: var(--ink-soft); }
-.flow-node.active { border-color: var(--gold); box-shadow: 0 0 22px rgba(255, 210, 63, .55); transform: translateY(-2px); }
-.flow-node.router-node { border-color: var(--accent); }
-.flow-node.heartbeat-node { border-color: var(--good); }
-.heartbeat-ring {
-  position: absolute; inset: 6px; border-radius: 12px; border: 2px solid var(--good);
-  opacity: 0; animation: heartbeatRing 2.4s ease-out infinite; pointer-events: none;
+.map-heartbeat-node { border-color: var(--good); }
+.map-router-node { border-color: var(--accent); }
+.map-heartbeat-node strong, .map-router-node strong { display: block; font-size: .95rem; }
+.map-heartbeat-node span, .map-router-node span { display: block; font-size: .8rem; color: var(--ink-soft); }
+.map-heartbeat-ring {
+  position: absolute; inset: 4px; border-radius: 10px; border: 2px solid var(--good);
+  opacity: 0; animation: heartbeatRing 3.2s ease-out infinite; pointer-events: none;
 }
-.heartbeat-flow.dispatching .heartbeat-ring { animation-duration: .9s; }
-@keyframes heartbeatRing { 0% { opacity: .8; transform: scale(.94); } 70% { opacity: 0; transform: scale(1.05); } 100% { opacity: 0; } }
-.flow-link { position: relative; flex: 0 0 26px; align-self: center; height: 3px; border-radius: 3px; background: var(--border); overflow: visible; }
-.flow-link.lit { background: var(--gold); box-shadow: 0 0 10px rgba(255, 210, 63, .7); }
-.flow-pulse {
-  position: absolute; top: 50%; left: 0; width: 10px; height: 10px; margin-top: -5px; border-radius: 50%;
-  background: var(--gold); box-shadow: 0 0 12px var(--gold);
-  animation: flowPulse 2.4s ease-in-out infinite;
+@keyframes heartbeatRing { 0% { opacity: .45; transform: scale(.96); } 70% { opacity: 0; transform: scale(1.04); } 100% { opacity: 0; } }
+.map-heartbeat-wire { position: relative; flex: 0 0 72px; height: 3px; border-radius: 3px; background: var(--border); }
+.map-heartbeat-pulse {
+  position: absolute; top: 50%; left: 0; width: 11px; height: 11px; margin-top: -5.5px; border-radius: 50%;
+  background: var(--good); box-shadow: 0 0 12px var(--good); opacity: 0;
+  animation: mapHeartbeatPulse 1.2s ease-in-out 1 forwards;
 }
-.heartbeat-flow.dispatching .flow-pulse { animation-duration: .8s; }
-@keyframes flowPulse { 0% { left: 0; opacity: 0; } 25% { opacity: 1; } 75% { opacity: 1; } 100% { left: calc(100% - 10px); opacity: 0; } }
-.flow-caption { flex: 1 1 100%; color: var(--ink-soft); font-size: .95rem; margin-top: .4rem; overflow-wrap: anywhere; }
+@keyframes mapHeartbeatPulse { 0% { left: 0; opacity: 0; } 20% { opacity: 1; } 80% { opacity: 1; } 100% { left: calc(100% - 11px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .map-heartbeat-ring, .map-heartbeat-pulse { animation: none; } }
 
 /* Insights */
 .insights-chart { width: 100%; height: auto; display: block; }
@@ -478,3 +473,5 @@ button.agent-icon { border: 0; cursor: pointer; font: inherit; }
   75% { transform: translateY(-4px) scale(1.08); }
   100% { transform: translateY(0) scale(1); }
 }
+
+.insights-ribbons { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1rem; }

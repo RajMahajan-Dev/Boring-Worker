@@ -151,14 +151,18 @@ export async function runPipeline(repositoryPath, options = {}) {
     if (evt.type === 'ai_thought') {
       await log({ ...createLogEntry(runId, 'ai_thought', agent, evt.decision || 'thought', repositoryPath, mode, null, `${agent} AI thought (${evt.model}): ${evt.thought}`),
         aiThought: evt.thought, model: evt.model, decision: evt.decision, confidence: evt.confidence });
+    } else if (evt.type === 'ai_waiting') {
+      await log(createLogEntry(runId, 'ai_waiting', agent, 'waiting', repositoryPath, mode, null, `AI waiting for Ollama (${agent}, attempt ${evt.attempt || 'final'}): ${evt.reason}. No deterministic fallback.`));
     } else {
       await log(createLogEntry(runId, 'ai_unavailable', agent, 'fallback', repositoryPath, mode, null, `AI unavailable, deterministic fallback: ${evt.reason}`));
     }
   });
   if (brain.enabled !== false && typeof brain.ensure === 'function') {
-    const available = await brain.ensure();
-    await log(createLogEntry(runId, available ? 'ai_available' : 'ai_unavailable', null, available ? 'available' : 'fallback', repositoryPath, mode, null,
-      available ? `Ollama AI brain ready: ${brain.model} at ${brain.host}. Agents hand thoughts to each other.` : `AI unavailable, deterministic fallback: ${brain.unavailableReason}`));
+    const available = await brain.ensure(async (evt) => {
+      await log(createLogEntry(runId, 'ai_waiting', null, 'waiting', repositoryPath, mode, null, `AI waiting for Ollama warmup (attempt ${evt.attempt}): ${evt.reason}`));
+    });
+    await log(createLogEntry(runId, available ? 'ai_available' : brain.required ? 'ai_waiting' : 'ai_unavailable', null, available ? 'available' : brain.required ? 'waiting' : 'fallback', repositoryPath, mode, null,
+      available ? `Ollama AI brain ready: ${brain.model} at ${brain.host}. Agents hand thoughts to each other.` : brain.required ? `AI waiting: ${brain.unavailableReason}. Tasks block until Ollama responds; no deterministic fallback.` : `AI unavailable, deterministic fallback: ${brain.unavailableReason}`));
   } else if (brain.enabled === false) {
     await log(createLogEntry(runId, 'ai_unavailable', null, 'disabled', repositoryPath, mode, null, 'AI disabled (--no-ai). Deterministic pipeline only.'));
   }
