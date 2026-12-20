@@ -227,6 +227,8 @@ export default function App() {
   const [hours, setHours] = useState(6)
   const [prToggle, setPrToggle] = useState(true)
   const [controlMsg, setControlMsg] = useState('')
+  const [logoBurst, setLogoBurst] = useState(0)
+  const [iconBurst, setIconBurst] = useState(null)
   const [theme, setTheme] = useState(() => {
     try {
       const storedTheme = localStorage.getItem('boring-worker-theme')
@@ -360,14 +362,17 @@ export default function App() {
         <header className="header">
           <div className="header-left">
             <p className="eyebrow">WeMakeDevs Night Shift</p>
-            <h1 className="brand"><MarigoldMark /><span className="wordmark">Marigold</span></h1>
+            <h1 className="brand"><button type="button" className={`logo-btn ${logoBurst ? 'burst' : ''}`} key={logoBurst} onClick={() => setLogoBurst((n) => n + 1)} aria-label="Marigold logo"><MarigoldMark /></button><span className="wordmark">Marigold</span></h1>
             <span className="subtitle">Marigold fixes your repo at night. Wake up to a PR.</span>
           </div>
           <div className="controls">
             <label className="repo-label" htmlFor="repo-path">Repository</label>
             <input id="repo-path" className="repo-input" value={repositoryPath === '.' ? '' : repositoryPath} onChange={(e) => setRepositoryPath(e.target.value || '.')} disabled={isRunning} placeholder="Boring-Worker (current repo)" title="Current repository root. Type a relative path inside the project to target another folder." aria-label="Repository: current repo root, or a relative path inside the project" />
             <AnimatedThemeToggler theme={theme} onToggle={setTheme} />
-            <SignalOrb state={signalOrbState} size={36} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
+            <span className="orb-wrap" tabIndex={0} role="img" aria-label="Marigold: AI agents watch your repo overnight, solve docs/code issues, and open a PR by morning.">
+              <SignalOrb state={signalOrbState} size={36} color={signalOrbState === 'speaking' ? '#f85149' : signalOrbState === 'thinking' ? '#58a6ff' : '#8b949e'} ariaLabel={`Status: ${signalOrbState}`} />
+              <span className="orb-tooltip">Marigold: AI agents watch your repo overnight, solve docs/code issues, and open a PR by morning.</span>
+            </span>
           </div>
         </header>
         <nav className="page-nav" aria-label="Dashboard pages">
@@ -467,7 +472,7 @@ export default function App() {
                     <TiltedCardLayer depth={24}>
                       <div className="tilt-face">
                         <div className="agent-card-header">
-                          <span className="agent-name"><span className="agent-icon" style={{ background: agent.color }}>{agent.initials}</span>{agent.name}</span>
+                          <span className="agent-name"><button type="button" className={`agent-icon ${iconBurst === agent.id ? 'bounce' : ''}`} style={{ background: agent.color }} onClick={(e) => { e.stopPropagation(); setIconBurst(agent.id); setTimeout(() => setIconBurst(null), 650) }} aria-label={`${agent.name} icon`}>{agent.initials}</button>{agent.name}</span>
                           <StatusMark status={state.status} label={state.label} size={20} />
                         </div>
                         <p className="tilt-status">{state.label}</p>
@@ -501,7 +506,7 @@ export default function App() {
               <div className="detail-card"><h2>Agents</h2><p>Five Omega agents, one queue, solved one by one. Unknown commands go to a PR; only extreme risky commands need approval.</p></div>
               <div className="detail-grid">{AGENTS.map((agent) => (
                 <div key={agent.id} className="detail-card">
-                  <h2><span className="agent-icon" style={{ background: agent.color }}>{agent.initials}</span> {agent.name}</h2>
+                  <h2><button type="button" className={`agent-icon ${iconBurst === agent.id ? 'bounce' : ''}`} style={{ background: agent.color }} onClick={(e) => { e.stopPropagation(); setIconBurst(agent.id); setTimeout(() => setIconBurst(null), 650) }} aria-label={`${agent.name} icon`}>{agent.initials}</button> {agent.name}</h2>
                   <p>{agent.about}</p>
                   <p><strong>Status:</strong> {agentStates[agent.id].label}</p>
                   <p><strong>Current / last:</strong> {agentStates[agent.id].action}</p>
