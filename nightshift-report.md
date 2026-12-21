@@ -3,9 +3,9 @@
 Repository: C:\Users\rajma\NightShift
 Status: pr_ready
 Mode: create-pr
-Run ID: continuous-1797834347990
-Started: 2026-12-21T06:25:47.990Z
-Finished: 2026-12-21T06:26:49.734Z
+Run ID: continuous-1797834453063
+Started: 2026-12-21T06:27:33.059Z
+Finished: 2026-12-21T06:27:56.531Z
 Solved: 3
 Planned (dry-run): 0
 Proposed in PR: 8
@@ -13,7 +13,7 @@ Blocked (extreme approval only): 0
 Remaining in queue: 0
 
 ## Morning report
-- Pull request: https://github.com/RajMahajan-Dev/Boring-Worker/pull/4
+- Pull request: {{PR_URL}}
 - Solved: npm run tests -> npm run test, npm run reports -> npm run report, npm run dashboards -> npm run dashboard
 - AI status: working (model qwen2.5:3b)
 - SonarQube open issues: 7; broken README links: 1 (proposed in PR, no fix invented)
@@ -61,17 +61,17 @@ Marigold continuous mode solved 3 safe tasks and proposed SonarQube MAJOR javasc
 - Per-agent AI thoughts: scout success 4 / fail 0 / waiting 0; triager success 6 / fail 0 / waiting 0; fixer success 6 / fail 0 / waiting 0; verifier success 6 / fail 0 / waiting 0; reporter success 0 / fail 0 / waiting 0; router success 1 / fail 0 / waiting 0
 
 ## AI agent thoughts (exact Ollama response summaries)
-1. **scout** (qwen2.5:3b, decision: reviewed, confidence: 0.8): Propose SonarQube issues for PR and accept README typos
-2. **scout** (qwen2.5:3b, decision: accepted, confidence: 0.95): The commands 'tests', 'reports', and 'dashboards' are likely typos and do not require immediate action or approval.
+1. **scout** (qwen2.5:3b, decision: reviewed, confidence: 0.8): SonarQube findings are all marked for review and fixing in code, not typos or risky commands, so they are reviewed and proposed to the PR.
+2. **scout** (qwen2.5:3b, decision: accepted, confidence: 0.8): Propose unknown commands to PR and review existing commands for typos.
 3. **triager** (qwen2.5:3b, decision: safe_auto_fix): tests is the plural of existing test
 4. **triager** (qwen2.5:3b, decision: safe_auto_fix): reports is a common typo for the existing script 'report'
-5. **triager** (qwen2.5:3b, decision: safe_auto_fix): dashboards is likely a typo for the existing dashboard script
-6. **fixer** (qwen2.5:3b, decision: accepted, confidence: 0.95): Updating the README command from 'npm run tests' to 'npm run test' for the typo in the 'tests' command.
-7. **verifier** (qwen2.5:3b, decision: accepted, confidence: 0.95): Accepted the fix for the typo in the README for the 'npm run tests' command.
-8. **fixer** (qwen2.5:3b, decision: accepted, confidence: 0.9): Fixes a README typo for the 'npm run reports' command to 'npm run report'
-9. **verifier** (qwen2.5:3b, decision: accepted, confidence: 0.9): Continued acceptance of README typo fixes for 'npm run reports'
-10. **fixer** (qwen2.5:3b, decision: accepted, confidence: 0): Fixes the typo in the README for the 'dashboards' command to 'dashboard'
-11. **verifier** (qwen2.5:3b, decision: accepted, confidence: 0.9): Continued acceptance of README typo fixes for 'dashboards'
+5. **triager** (qwen2.5:3b, decision: safe_auto_fix): dashboards is likely a typo for the singular dashboard script
+6. **fixer** (qwen2.5:3b, decision: accepted, confidence: 0.95): Updating the README command from 'npm run tests' to 'npm run test' to correct the typo and align with the singular form of the existing 'test' command.
+7. **verifier** (qwen2.5:3b, decision: accepted, confidence: 0.9): Fixed typo commands and kept the auto-fix status as per Triager's and Fixer's decisions.
+8. **fixer** (qwen2.5:3b, decision: accepted, confidence: 0.9): Fix README typo for 'reports' command to 'report'
+9. **verifier** (qwen2.5:3b, decision: accepted, confidence: 0.9): Fixed 'npm run reports' to 'npm run report' as a safe auto-fix.
+10. **fixer** (qwen2.5:3b, decision: accepted, confidence: 0.95): Fix README typo for 'dashboards' command to 'dashboard'
+11. **verifier** (qwen2.5:3b, decision: accepted, confidence: 0.9): Fixed typo in 'npm run dashboards' to 'npm run dashboard'
 
 ## Safety
 - Safe tasks were solved sequentially, never on a fixed interval.
