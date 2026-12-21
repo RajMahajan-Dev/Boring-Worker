@@ -59,7 +59,7 @@ In Continuous Mode with `--create-pr` (or `--apply-safe`), Marigold **auto-syncs
 
 ## Dashboard
 
-`npm run dashboard` serves http://127.0.0.1:4173 — Marigold's mission-control UI (React Bits JS + CSS; neon purple dark, very light yellow light): a prominent **repo status card** (“Up to date & corrected”, “New commit detected — solving…”, “PR ready”, “Extreme approval needed” — driven by real events), an animated **Heartbeat → Marigold Router → Scout → Triager → Fixer → Verifier → Reporter → PR** flow whose pulses reflect real heartbeat/sync/AI/task/PR events (slow idle pulse, fast highlighted dispatch), an **Insights** graph (tasks solved, heartbeat checks, queue over time from real logs) with last-sync/commits-pulled/tasks-solved/AI-thoughts/PR-status/uptime stats, **LiquidChrome** background, **RubberSegment** page nav, **TiltedCard** agent cards, **AgentRelay** communication map, **SignalOrb**, **ThoughtLine**, minimal approval card (extreme only), and simple Report & Audio. Audio uses the browser voice, free, no API key.
+`npm run dashboard` serves http://127.0.0.1:4173 — Marigold's analytics dashboard (sidebar, metric cards, severity graph X = number of tasks / Y = severity, agent status, live activity, report & audio, PR status, light/dark theme), driven only by real run events and state. Audio uses the browser voice, free, no API key.
 
 ### Dashboard controls (all real, no demo buttons)
 

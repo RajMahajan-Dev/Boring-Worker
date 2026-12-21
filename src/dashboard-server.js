@@ -13,6 +13,7 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DASHBOARD_DIST = path.join(PROJECT_ROOT, 'dashboard', 'dist');
 const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
 
+const SERVER_STARTED_AT = Date.now();
 const app = express();
 app.use(express.json());
 
@@ -177,11 +178,57 @@ app.get('/api/logs', async (req, res) => {
     try { latestResult = JSON.parse(await fs.readFile(safeJoinInside(LOGS_DIR, 'latest-result.json'), 'utf8')); } catch { /* none yet */ }
     try { continuousState = JSON.parse(await fs.readFile(safeJoinInside(LOGS_DIR, 'continuous-state.json'), 'utf8')); } catch { /* none yet */ }
 
+    // Real live metrics for the dashboard. Every value is counted from
+    // actual log events / run state; nothing is estimated or dummy.
+    const now = Date.now();
+    const severityCounts = { simple: 0, complex: 0, extreme: 0 };
+    const severityPoints = [];
+    const agentDurationsMs = {};
+    let heartbeatCount = 0;
+    let lastHeartbeatAt = null;
+    let aiThoughtCount = 0;
+    for (const event of allLines) {
+      const sev = event.event === 'task_completed' ? [1, 'simple'] : event.event === 'task_proposed' ? [2, 'complex'] : event.event === 'task_blocked' ? [3, 'extreme'] : null;
+      if (sev) { severityCounts[sev[1]]++; severityPoints.push({ x: severityPoints.length + 1, y: sev[0], severity: sev[1], command: event.command || '' }); }
+      else if (event.event === 'heartbeat') { heartbeatCount++; lastHeartbeatAt = event.timestamp; }
+      else if (event.event === 'ai_thought') aiThoughtCount++;
+      if (event.agent && Number.isFinite(event.durationMs)) {
+        agentDurationsMs[event.agent] = (agentDurationsMs[event.agent] || 0) + event.durationMs;
+      }
+    }
+    for (const entry of latestResult?.timeline || []) {
+      if (entry.agent && Number.isFinite(entry.durationMs) && !agentDurationsMs[entry.agent]) {
+        agentDurationsMs[entry.agent] = entry.durationMs;
+      }
+    }
+    const finishedRuns = recentRuns.filter((r) => r.finalStatus);
+    const successfulRuns = finishedRuns.filter((r) => ['passed', 'pr_ready', 'fix_pending'].includes(r.finalStatus)).length;
+    const runStartedAt = continuousState?.startedAt || latestResult?.startedAt || null;
+    const runFinishedAt = continuousState?.finishedAt || latestResult?.finishedAt || null;
+    const metrics = {
+      serverUptimeMs: now - SERVER_STARTED_AT,
+      totalEvents: allLines.length,
+      heartbeatCount,
+      lastHeartbeatAt,
+      aiThoughtCount,
+      severityCounts,
+      severityPoints,
+      agentDurationsMs,
+      totalRuns: recentRuns.length,
+      finishedRuns: finishedRuns.length,
+      successfulRuns,
+      successRate: finishedRuns.length ? successfulRuns / finishedRuns.length : null,
+      runElapsedMs: runStartedAt ? Math.max(0, (runFinishedAt ? new Date(runFinishedAt).getTime() : now) - new Date(runStartedAt).getTime()) : null,
+      runStartedAt,
+      runFinishedAt
+    };
+
     res.json({
       events: recentEvents,
       runs: recentRuns,
       latestResult,
       continuousState,
+      metrics,
       skippedLines
     });
   } catch (err) {
