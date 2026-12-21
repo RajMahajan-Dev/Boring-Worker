@@ -6,6 +6,7 @@ import {
   RefreshCw, Eye, FileText, TrendingUp, Play, Pause, Square, Volume2, GitPullRequest,
   Bot, ListChecks, Radio
 } from 'lucide-react';
+import RouterTopology from './RouterTopology.jsx';
 
 // Skymetrics UI design as supplied; only names/data below are Marigold's real data.
 const navigation = [
@@ -220,6 +221,7 @@ function Overview({ d, control, onControl, onSpeak, onSelect, onDecision }) {
       <MetricCard name="AI (Ollama)" value={title(d.aiStatus)} change={d.ai?.model || 'qwen2.5:3b'} kind={d.aiStatus === 'failed' ? 'down' : 'up'}
         caption={d.aiStatus === 'failed' ? (d.ai?.lastError || 'AI failed — not solved by fallback') : d.aiStatus === 'working' ? 'AI agents are working' : 'AI waiting to start'} />
     </div>
+    <RouterTopology d={d} control={control} />
     <div className="dashboard-grid">
       <section className="panel sales-panel"><div className="panel-head">
         <div><h3>Agent Activity</h3><p>Raw log events per {d.series.bucketLabel} · X: time · Y: events</p></div>

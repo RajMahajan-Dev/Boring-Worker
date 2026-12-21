@@ -78,7 +78,7 @@ Set `MARIGOLD_CLOUD_SYNC=off` in `.env` to disable cloud sync completely.
 
 ## Dashboard
 
-`npm run dashboard` serves http://127.0.0.1:4173 — Marigold's analytics dashboard (sidebar, metric cards, severity graph X = number of tasks / Y = severity, agent status, live activity, report & audio, PR status, light/dark theme), driven only by real run events and state. Audio uses the browser voice, free, no API key.
+`npm run dashboard` serves http://127.0.0.1:4173 — Marigold's analytics dashboard (sidebar, metric cards, severity graph X = number of tasks / Y = severity, full-width router topology above Agent Activity showing real incoming (repo/agent -> router, green) and outgoing (router -> agent/PR/report, blue; red = error/blocked) log flow with latest incoming/outgoing lists, agent status, live activity, report & audio, PR status, light/dark theme), driven only by real run events and state. Audio uses the browser voice, free, no API key.
 
 ### Dashboard controls (all real, no demo buttons)
 
