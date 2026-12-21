@@ -22,6 +22,14 @@ export function runGit(args, cwd, timeout = 60000) {
   });
 }
 
+/** Porcelain v1 line -> filename. runGit trims stdout, so the first line
+ * may lose its leading status space ("M package-lock.json", not
+ * " M package-lock.json"); slicing 3 chars ate the 'p' -> ackage-lock. */
+export function parsePorcelainLine(line) {
+  const rest = line[2] === ' ' ? line.slice(3) : line[1] === ' ' ? line.slice(2) : line;
+  return rest.trim().replace(/^"|"$/g, '').split(' -> ').pop();
+}
+
 const MARIGOLD_ARTIFACT = /^(runs|logs|\.omega)\//;
 
 /** Porcelain entries that are not Marigold's own artifacts. */

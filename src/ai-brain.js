@@ -32,9 +32,13 @@ export const AGENT_ROLES = {
 
 const DECISION_ALIASES = {
   safe: 'safe_auto_fix', safe_auto_fix: 'safe_auto_fix', auto_fix: 'safe_auto_fix', fix: 'safe_auto_fix',
-  propose: 'propose_in_pr', propose_in_pr: 'propose_in_pr', pr: 'propose_in_pr', unknown: 'propose_in_pr',
+  safe_fix: 'safe_auto_fix', typo: 'safe_auto_fix', typo_fix: 'safe_auto_fix', fix_readme: 'safe_auto_fix',
+  propose: 'propose_in_pr', propose_in_pr: 'propose_in_pr', propose_pr: 'propose_in_pr', pr: 'propose_in_pr',
+  pr_proposal: 'propose_in_pr', unknown: 'propose_in_pr', propose_in_a_pr: 'propose_in_pr',
   extreme: 'extreme_human_approval', extreme_human_approval: 'extreme_human_approval',
-  human: 'extreme_human_approval', blocked: 'extreme_human_approval', approval: 'extreme_human_approval'
+  extreme_approval: 'extreme_human_approval', human_approval: 'extreme_human_approval',
+  needs_human: 'extreme_human_approval', human: 'extreme_human_approval',
+  blocked: 'extreme_human_approval', approval: 'extreme_human_approval'
 };
 
 export function normalizeAiDecision(value) {
@@ -58,16 +62,113 @@ export function applyAiSafety(command, deterministicDecision, aiDecision) {
   return deterministicDecision;
 }
 
-/** Parse model JSON robustly: strips ``` fences and surrounding prose. */
+/** Parse model JSON robustly: fences, prose, arrays, trailing commas. */
 export function parseAiJson(content) {
+  if (content && typeof content === 'object') return content;
   if (typeof content !== 'string' || !content.trim()) return null;
-  let text = content.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  try { return JSON.parse(text); } catch { /* fall through to brace extraction */ }
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start === -1 || end <= start) return null;
-  try { return JSON.parse(text.slice(start, end + 1)); } catch { return null; }
+  const text = content.trim();
+  const candidates = [];
+  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) candidates.push(m[1].trim());
+  candidates.push(text);
+  // Balanced {...} / [...] substrings, so prose around the JSON is ignored.
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '{' && text[i] !== '[') continue;
+    const open = text[i]; const close = open === '{' ? '}' : ']';
+    let depth = 0; let inStr = false; let esc = false;
+    for (let j = i; j < text.length; j++) {
+      const ch = text[j];
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+      if (ch === '"') inStr = true;
+      else if (ch === open) depth++;
+      else if (ch === close && --depth === 0) { candidates.push(text.slice(i, j + 1)); break; }
+    }
+  }
+  for (const c of candidates) {
+    for (const variant of [c, c.replace(/,\s*([}\]])/g, '$1')]) {
+      try { const v = JSON.parse(variant); if (v && typeof v === 'object') return v; } catch { /* next */ }
+    }
+  }
+  return null;
 }
+
+const pick = (obj, keys) => {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const lower = {};
+  for (const [k, v] of Object.entries(obj)) lower[k.toLowerCase().replace(/[\s_-]+/g, '')] = v;
+  for (const k of keys) { const v = lower[k.toLowerCase().replace(/[\s_-]+/g, '')]; if (v !== undefined && v !== '') return v; }
+  return undefined;
+};
+
+/** Normalize one model task entry: alternate keys/casing/synonyms tolerated,
+ * command filled from request context when the model omits it. */
+export function normalizeAiTask(raw, fallbackCommand = null) {
+  if (!raw || typeof raw !== 'object') return null;
+  const command = pick(raw, ['command', 'cmd', 'name', 'script', 'missingCommand', 'missing']) || fallbackCommand;
+  const decision = normalizeAiDecision(pick(raw, ['decision', 'action', 'classification', 'verdict', 'result']));
+  const targetRaw = pick(raw, ['targetScript', 'target', 'fixedCommand', 'replacement', 'correctScript', 'suggestedScript', 'fixTo']);
+  const reason = pick(raw, ['reason', 'why', 'explanation']);
+  const thought = pick(raw, ['thought', 'reasoning', 'thinking']);
+  return {
+    command: typeof command === 'string' ? command.trim().replace(/^npm run\s+/, '') : command,
+    decision,
+    targetScript: typeof targetRaw === 'string' && targetRaw.trim() && targetRaw.trim().toLowerCase() !== 'null'
+      ? targetRaw.trim().replace(/^npm run\s+/, '') : null,
+    reason: typeof reason === 'string' ? reason.trim().slice(0, 500) : null,
+    thought: typeof thought === 'string' ? thought.trim().slice(0, 1000) : null
+  };
+}
+
+/** Extract + validate the Triager decision for ONE command from a model
+ * result (single object, tasks[], or array). Returns {error} naming the
+ * exact missing/invalid field so the retry prompt can correct only that. */
+export function extractTriagerDecision(result, command, scriptKeys = []) {
+  const candidates = [];
+  const rawTasks = Array.isArray(result) ? result : (result?.tasks || result?.decisions || []);
+  for (const t of Array.isArray(rawTasks) ? rawTasks : []) candidates.push(normalizeAiTask(t));
+  if (result && !Array.isArray(result) && (result.decision || result.action || result.command)) {
+    candidates.push(normalizeAiTask(result, command));
+  }
+  const usable = candidates.filter(Boolean);
+  const entry = usable.find((t) => t.command === command)
+    || (usable.length === 1 ? usable[0] : null)
+    || (result?.decision ? normalizeAiTask(result, command) : null);
+  if (!entry || !entry.decision) {
+    return { error: `Ollama response gave no decision for '${command}' (missing field: decision)` };
+  }
+  entry.command = command;
+  entry.thought = entry.thought || (typeof result?.thought === 'string' ? result.thought.trim().slice(0, 1000) : null) || entry.reason;
+  entry.reason = entry.reason || entry.thought;
+  if (!entry.thought) return { error: `Ollama response for '${command}' is missing field: thought` };
+  if (entry.decision === 'safe_auto_fix' && !isRiskyCommand(command)) {
+    if (!entry.targetScript) return { error: `Ollama chose safe_auto_fix for '${command}' but gave no targetScript (missing field: targetScript)` };
+    if (scriptKeys.length && !scriptKeys.includes(entry.targetScript)) {
+      return { error: `Ollama targetScript '${entry.targetScript}' for '${command}' is not an existing script (invalid field: targetScript; existing scripts: ${scriptKeys.join(', ')})` };
+    }
+  }
+  return entry;
+}
+
+const TRIAGE_SCHEMA = {
+  type: 'object',
+  properties: {
+    command: { type: 'string' },
+    decision: { type: 'string', enum: ['safe_auto_fix', 'propose_in_pr', 'extreme_human_approval'] },
+    targetScript: { type: ['string', 'null'] },
+    reason: { type: 'string' },
+    thought: { type: 'string' }
+  },
+  required: ['command', 'decision', 'targetScript', 'reason', 'thought']
+};
+const THOUGHT_SCHEMA = {
+  type: 'object',
+  properties: {
+    thought: { type: 'string' },
+    decision: { type: 'string' },
+    confidence: { type: 'number' },
+    summary: { type: 'string' }
+  },
+  required: ['thought']
+};
 
 function truncate(value, max = 4000) {
   const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
@@ -170,72 +271,121 @@ export function createAiBrain(options = {}) {
       }
     },
 
-    async think({ agent, task, context = {}, previousThoughts = [], onWaiting } = {}) {
+    async think({ agent, task, context = {}, previousThoughts = [], onWaiting, validate = null, maxAttempts = 8 } = {}) {
       const base = { agent, model: brain.model };
       if (!brain.enabled) return { ok: false, fallback: true, ...base, reason: 'AI disabled.' };
       const deadline = Date.now() + config.maxWaitMs;
       let attempt = 0;
+      let correction = null;
       while (true) {
        attempt++;
-       const result = await brain.thinkOnce({ agent, task, context, previousThoughts });
+       let result = await brain.thinkOnce({ agent, task, context, previousThoughts, correction });
+       // Structured validation (e.g. one Triager decision): an unusable
+       // shape is retried for THIS command only, with a corrective prompt
+       // naming the exact missing/invalid field. Never a silent fallback.
+       if (result.ok && validate) {
+         const verdict = validate(result);
+         if (verdict?.error) result = { ok: false, fallback: true, kind: 'invalid', ...base, reason: verdict.error };
+         else if (verdict) result = { ...result, validated: verdict };
+       }
        if (result.ok) { noteAi(brain, agent, 'success'); return result; }
        if (!brain.required) { noteAi(brain, agent, 'failed', result.reason); return result; }
        brain.available = false; brain.unavailableReason = result.reason;
-       if (Date.now() >= deadline) { noteAi(brain, agent, 'failed', result.reason); return { ...result, waiting: true }; }
+       const invalidExhausted = result.kind === 'invalid' && attempt >= maxAttempts;
+       if (invalidExhausted || Date.now() >= deadline) { noteAi(brain, agent, 'failed', result.reason); return { ...result, waiting: true, attempts: attempt }; }
+       correction = result.kind === 'invalid' ? result.reason : null;
        noteAi(brain, agent, 'waiting', result.reason);
-       const wait = Math.min(config.retryDelayMs * 2 ** Math.min(attempt - 1, 4), 30000, Math.max(0, deadline - Date.now()));
+       const wait = result.kind === 'invalid'
+         ? Math.min(config.retryDelayMs, 2000)
+         : Math.min(config.retryDelayMs * 2 ** Math.min(attempt - 1, 4), 30000, Math.max(0, deadline - Date.now()));
        if (onWaiting) await onWaiting({ type: 'ai_waiting', agent, model: brain.model, attempt, reason: result.reason });
        await sleep(wait);
       }
     },
 
-    async thinkOnce({ agent, task, context = {}, previousThoughts = [] } = {}) {
+    async thinkOnce({ agent, task, context = {}, previousThoughts = [], correction = null } = {}) {
       const base = { agent, model: brain.model };
       try {
-        const role = AGENT_ROLES[agent] || `You are the ${agent} agent in Marigold's overnight team.`;
-        const prompt = [
-          role,
-          'Safety rails you cannot override: risky commands need extreme human approval and are never auto-fixed; unknown commands go to a PR proposal; only clear README typos to existing scripts are safe fixes; never invent scripts or commands to run.',
-          `Task: ${truncate(task, 1000)}`,
-          `Context (deterministic facts): ${truncate(context, 1500)}`,
-          `Previous agents' thoughts (build on these, hand a better solution to the next agent): ${truncate(previousThoughts.map((t) => ({ agent: t.agent, thought: t.thought, decision: t.decision })))}`,
-          'Reply with ONLY a JSON object: {"thought":"your reasoning, 1-3 sentences","decision":"safe_auto_fix|propose_in_pr|extreme_human_approval|accepted|reviewed","confidence":0.0,"summary":"optional short summary","tasks":[{"command":"...","decision":"..."}]}. Include "tasks" only when classifying commands.'
-        ].join('\n\n');
+        const triageCommand = agent === 'triager' ? (context.command || context.triageCommand || null) : null;
+        const scriptKeys = context.scriptKeys || [];
+        let prompt; let format; let numPredict;
+        if (triageCommand) {
+          // ONE command per call, short prompt, exact fields, tiny examples:
+          // a 3B model reliably fills this; batch classification truncated.
+          format = TRIAGE_SCHEMA; numPredict = 160;
+          prompt = [
+            `You are Triager. Classify ONLY this one missing README command: "${triageCommand}".`,
+            `Existing package.json scripts: ${scriptKeys.join(', ') || 'none'}.`,
+            'Rules: safe_auto_fix only if it is a clear typo of ONE existing script (targetScript = that script). Unknown command = propose_in_pr, targetScript null. Risky/destructive (deploy, publish, delete, migrate...) = extreme_human_approval, targetScript null.',
+            'Examples: {"command":"tests","decision":"safe_auto_fix","targetScript":"test","reason":"typo of test","thought":"tests is the plural of existing test"}',
+            '{"command":"demo","decision":"propose_in_pr","targetScript":null,"reason":"unknown, no such script","thought":"demo is not a typo of any script"}',
+            '{"command":"deploy","decision":"extreme_human_approval","targetScript":null,"reason":"risky production command","thought":"deploy must never be auto-fixed"}',
+            previousThoughts.length ? `Scout thought: ${truncate(previousThoughts[previousThoughts.length - 1]?.thought, 300)}` : '',
+            correction ? `CORRECTION: your last reply was unusable: ${correction}. Fix exactly that field and reply again.` : '',
+            `Reply with ONLY one JSON object for "${triageCommand}": {"command":"${triageCommand}","decision":"safe_auto_fix|propose_in_pr|extreme_human_approval","targetScript":"existing script or null","reason":"short","thought":"1 sentence"}`
+          ].filter(Boolean).join('\n');
+        } else {
+          const role = AGENT_ROLES[agent] || `You are the ${agent} agent in Marigold's overnight team.`;
+          format = THOUGHT_SCHEMA; numPredict = 220;
+          prompt = [
+            role,
+            'Safety rails you cannot override: risky commands need extreme human approval and are never auto-fixed; unknown commands go to a PR proposal; only clear README typos to existing scripts are safe fixes; never invent scripts or commands to run.',
+            `Task: ${truncate(task, 1000)}`,
+            `Context (deterministic facts): ${truncate(context, 1500)}`,
+            `Previous agents' thoughts (build on these, hand a better solution to the next agent): ${truncate(previousThoughts.map((t) => ({ agent: t.agent, thought: t.thought, decision: t.decision })))}`,
+            correction ? `CORRECTION: your last reply was unusable: ${correction}. Reply again with valid JSON including a "thought" field.` : '',
+            'Reply with ONLY a JSON object: {"thought":"your reasoning, 1-3 sentences","decision":"accepted|reviewed","confidence":0.0,"summary":"optional short summary"}'
+          ].filter(Boolean).join('\n\n');
+        }
         const res = await fetchWithTimeout(fetchImpl, `${brain.host}/api/chat`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             model: brain.model,
             stream: false,
-            format: 'json',
+            format,
             keep_alive: '30m',
-            options: { temperature: 0.2, num_predict: 220 },
+            options: { temperature: 0, num_predict: numPredict },
             messages: [
               { role: 'system', content: 'You are one agent in Marigold, an overnight repo-maintenance team. Reply with JSON only.' },
               { role: 'user', content: prompt }
             ]
           })
         }, config.timeoutMs);
-        if (!res.ok) return { ok: false, fallback: true, ...base, reason: `Ollama HTTP ${res.status}` };
+        if (!res.ok) return { ok: false, fallback: true, kind: 'unavailable', ...base, reason: `Ollama HTTP ${res.status}` };
         const data = await res.json().catch(() => null);
         const content = data?.message?.content ?? data?.response ?? '';
         const parsed = parseAiJson(content);
-        if (!parsed || typeof parsed.thought !== 'string' || !parsed.thought.trim()) {
-          return { ok: false, fallback: true, ...base, reason: 'Ollama reply was not valid thought JSON.' };
+        if (!parsed) {
+          return { ok: false, fallback: true, kind: 'invalid', ...base, reason: 'Ollama reply was not valid thought JSON (missing field: thought).' };
+        }
+        const root = Array.isArray(parsed) ? { tasks: parsed } : parsed;
+        const thoughtRaw = pick(root, ['thought', 'reasoning', 'thinking']) || pick(root, ['reason', 'why']);
+        const single = normalizeAiTask(root, triageCommand);
+        const rawTasks = root.tasks || root.decisions || (Array.isArray(parsed) ? parsed : []);
+        const tasks = (Array.isArray(rawTasks) ? rawTasks : [])
+          .map((t) => normalizeAiTask(t, triageCommand)).filter((t) => t && t.command);
+        if (triageCommand && single?.decision && !tasks.some((t) => t.command === triageCommand)) tasks.push(single);
+        const thought = typeof thoughtRaw === 'string' && thoughtRaw.trim() ? thoughtRaw.trim().slice(0, 1000)
+          : (tasks.find((t) => t.thought)?.thought || null);
+        if (!thought) {
+          return { ok: false, fallback: true, kind: 'invalid', ...base, reason: 'Ollama reply was not valid thought JSON (missing field: thought).' };
         }
         return {
           ok: true,
           ...base,
-          thought: parsed.thought.trim().slice(0, 1000),
-          decision: normalizeAiDecision(parsed.decision) || (typeof parsed.decision === 'string' ? parsed.decision.slice(0, 60) : null),
-          confidence: typeof parsed.confidence === 'number' ? Math.min(1, Math.max(0, parsed.confidence)) : null,
-          summary: typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 500) : null,
-          tasks: Array.isArray(parsed.tasks)
-            ? parsed.tasks.filter((t) => t && typeof t.command === 'string').map((t) => ({ command: t.command, decision: normalizeAiDecision(t.decision) }))
-            : []
+          thought,
+          command: single?.command || triageCommand,
+          targetScript: single?.targetScript ?? null,
+          reason: single?.reason ?? null,
+          decision: single?.decision || normalizeAiDecision(pick(root, ['decision', 'action']))
+            || (typeof root.decision === 'string' ? root.decision.slice(0, 60) : null),
+          confidence: typeof root.confidence === 'number' ? Math.min(1, Math.max(0, root.confidence)) : null,
+          summary: typeof root.summary === 'string' ? root.summary.trim().slice(0, 500) : null,
+          tasks
         };
       } catch (err) {
-        return { ok: false, fallback: true, ...base, reason: err.name === 'AbortError' ? `Ollama timed out after ${config.timeoutMs}ms.` : `Ollama error: ${err.message}` };
+        return { ok: false, fallback: true, kind: 'unavailable', ...base, reason: err.name === 'AbortError' ? `Ollama timed out after ${config.timeoutMs}ms.` : `Ollama error: ${err.message}` };
       }
     }
   };
@@ -259,15 +409,20 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
  * and report through onThought (logging). Never throws; on failure the
  * brain is marked unavailable so later agents do not each wait on timeouts.
  */
-export async function collectThought(brain, aiThoughts, { agent, task, context }, onThought) {
+export async function collectThought(brain, aiThoughts, { agent, task, context, validate = null, maxAttempts = 8 }, onThought) {
   if (!brain || brain.enabled === false) return null;
   if (brain.available === false && !brain.required) return null;
   let result;
   try {
-    result = await brain.think({ agent, task, context, previousThoughts: aiThoughts,
+    result = await brain.think({ agent, task, context, previousThoughts: aiThoughts, validate, maxAttempts,
       onWaiting: async (evt) => { if (onThought) await onThought(evt); } });
   } catch (err) {
     result = { ok: false, fallback: true, agent, model: brain.model, reason: err.message };
+  }
+  if (result?.ok && validate && !result.validated) {
+    const verdict = validate(result);
+    if (verdict?.error) result = { ok: false, fallback: true, agent, model: brain.model, reason: verdict.error };
+    else if (verdict) result = { ...result, validated: verdict };
   }
   if (!result?.ok) {
     brain.available = false;
@@ -288,12 +443,57 @@ export async function collectThought(brain, aiThoughts, { agent, task, context }
     decision: result.decision ?? null,
     confidence: result.confidence ?? null,
     summary: result.summary ?? null,
+    command: result.command ?? null,
+    targetScript: result.targetScript ?? null,
+    reason: result.reason ?? null,
+    validated: result.validated ?? null,
     tasks: result.tasks || [],
     timestamp: new Date().toISOString()
   };
   aiThoughts.push(entry);
   if (onThought) await onThought({ type: 'ai_thought', ...entry });
   return entry;
+}
+
+/**
+ * Triager decisions ONE command at a time (tests, then reports, then
+ * dashboards): each call is short/structured and validated; only the
+ * failing command is re-asked with a correction naming the exact field.
+ * Returns one aggregated thought for applyTriagerThought, or null when AI
+ * is not required and unavailable (deterministic path, truthfully logged).
+ */
+export async function collectTriagerThoughts(brain, aiThoughts, { tasks = [], scriptKeys = [] } = {}, onThought) {
+  if (!brain || brain.enabled === false || !tasks.length) return null;
+  if (brain.available === false && !brain.required) return null;
+  const entries = [];
+  const decided = [];
+  for (const task of tasks) {
+    const entry = await collectThought(brain, aiThoughts, {
+      agent: 'triager',
+      task: `Classify ONLY the missing command '${task.command}'.`,
+      context: { command: task.command, scriptKeys, risky: isRiskyCommand(task.command) },
+      validate: (result) => extractTriagerDecision(result, task.command, scriptKeys),
+      maxAttempts: 8
+    }, onThought);
+    if (!entry) break; // not required + unavailable: deterministic fallback
+    const verdict = entry.validated || extractTriagerDecision(entry, task.command, scriptKeys);
+    const decisionEntry = { command: task.command, decision: verdict.decision, targetScript: verdict.targetScript ?? null, reason: verdict.reason ?? null, thought: verdict.thought || entry.thought };
+    entry.tasks = [decisionEntry];
+    entry.decision = verdict.decision;
+    entry.command = task.command;
+    entry.targetScript = decisionEntry.targetScript;
+    entries.push(entry);
+    decided.push(decisionEntry);
+  }
+  if (!entries.length) return null;
+  return {
+    agent: 'triager',
+    model: brain.model,
+    thought: entries.map((e) => `${e.command}: ${e.thought}`).join(' '),
+    decision: decided[0]?.decision ?? null,
+    tasks: decided,
+    timestamp: new Date().toISOString()
+  };
 }
 
 /** AI-decided triage: in required (--ai ollama) mode each task decision
@@ -307,10 +507,11 @@ export function applyTriagerThought(tasks, thought, options = {}) {
     if (required && tasks.length) { noteAi(options.brain, 'triager', 'failed', 'no AI thought was returned'); throw aiFailedError('triager', 'no AI thought was returned'); }
     return overrides;
   }
-  const perTask = new Map((thought.tasks || []).map((t) => [t.command, t.decision]));
+  const scriptKeys = options.scriptKeys || [];
+  const perTask = new Map((thought.tasks || []).map((t) => { const n = normalizeAiTask(t); return [n?.command, n]; }));
   for (const task of tasks) {
-    const raw = perTask.get(task.command) ?? (tasks.length === 1 ? thought.decision : null);
-    const aiDecision = ['safe_auto_fix', 'propose_in_pr', 'extreme_human_approval'].includes(raw) ? raw : null;
+    const entry = perTask.get(task.command) ?? (tasks.length === 1 ? normalizeAiTask(thought, task.command) : null);
+    const aiDecision = entry?.decision ?? null;
     if (!aiDecision) {
       if (required) { noteAi(options.brain, 'triager', 'failed', `Ollama response gave no decision for '${task.command}'`); throw aiFailedError('triager', `Ollama response gave no decision for '${task.command}'`); }
       continue;
@@ -320,7 +521,9 @@ export function applyTriagerThought(tasks, thought, options = {}) {
     let safetyBlocked = false;
     if (isRiskyCommand(task.command)) { final = 'extreme_human_approval'; safetyBlocked = aiDecision !== final; }
     else if (aiDecision === 'safe_auto_fix' && eligible !== 'safe_auto_fix') { final = 'propose_in_pr'; safetyBlocked = true; }
+    else if (aiDecision === 'safe_auto_fix' && scriptKeys.length && entry.targetScript && !scriptKeys.includes(entry.targetScript)) { final = 'propose_in_pr'; safetyBlocked = true; }
     task.aiDecision = aiDecision;
+    task.aiTargetScript = entry.targetScript ?? null;
     task.decisionSource = 'ollama';
     task.safetyBlocked = safetyBlocked;
     if (final !== task.decision) overrides[task.command] = final;

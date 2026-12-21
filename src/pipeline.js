@@ -8,7 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, resolveFileInsideRoot } from './safe-path.js';
-import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
+import { createAiBrain, collectThought, collectTriagerThoughts, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { runScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
 
@@ -148,7 +148,7 @@ export async function runPipeline(repositoryPath, options = {}) {
 
   const startEntry = createLogEntry(runId, 'run_started', null, null, repositoryPath, mode, null, 'Night Shift run started.');
   await log(startEntry);
-  const think = async (agent, task, context) => collectThought(brain, aiThoughts, { agent, task, context }, async (evt) => {
+  const onAiEvent = (agent) => async (evt) => {
     if (evt.type === 'ai_thought') {
       await log({ ...createLogEntry(runId, 'ai_thought', agent, evt.decision || 'thought', repositoryPath, mode, null, `${agent} AI thought (${evt.model}): ${evt.thought}`),
         aiThought: evt.thought, model: evt.model, decision: evt.decision, confidence: evt.confidence });
@@ -159,7 +159,9 @@ export async function runPipeline(repositoryPath, options = {}) {
     } else {
       await log(createLogEntry(runId, 'ai_unavailable', agent, 'fallback', repositoryPath, mode, null, `AI unavailable, deterministic fallback: ${evt.reason}`));
     }
-  });
+  };
+  const think = async (agent, task, context) => collectThought(brain, aiThoughts, { agent, task, context }, onAiEvent(agent));
+  const thinkTriager = async (tasks, scriptKeys) => collectTriagerThoughts(brain, aiThoughts, { tasks, scriptKeys }, onAiEvent('triager'));
   if (brain.enabled !== false && typeof brain.ensure === 'function') {
     const available = await brain.ensure(async (evt) => {
       await log(createLogEntry(runId, 'ai_waiting', null, 'waiting', repositoryPath, mode, null, `AI waiting for Ollama warmup (attempt ${evt.attempt}): ${evt.reason}`));
@@ -231,9 +233,8 @@ export async function runPipeline(repositoryPath, options = {}) {
   try {
     triageResult = triageScoutResult(scoutResult);
     if (triageResult.tasks.length) {
-      const triagerThought = await think('triager', 'Classify each missing command and give per-task decisions in tasks[]. Build on Scout thought.',
-        { missing: scoutResult.missing, scriptKeys: scoutResult.scriptKeys, facts: triageResult.tasks.map((t) => ({ command: t.command, risky: Boolean(t.extreme), proposedAction: t.proposedAction })) });
-      decisionOverrides = applyTriagerThought(triageResult.tasks, triagerThought, { required: brain.required === true, brain });
+      const triagerThought = await thinkTriager(triageResult.tasks, scoutResult.scriptKeys);
+      decisionOverrides = applyTriagerThought(triageResult.tasks, triagerThought, { required: brain.required === true, brain, scriptKeys: scoutResult.scriptKeys });
       triageResult.summary = recountTriage(triageResult.tasks);
     }
     const triageEndTime = Date.now();

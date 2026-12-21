@@ -8,7 +8,7 @@ import { fixSingleTask } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-request.js';
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
-import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
+import { createAiBrain, collectThought, collectTriagerThoughts, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
 import { runScoutExtras, formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
 import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
@@ -198,6 +198,23 @@ class ContinuousRun {
     return entry;
   }
 
+  async thinkTriager(tasks, scriptKeys) {
+    const entry = await collectTriagerThoughts(this.brain, this.state.aiThoughts, { tasks, scriptKeys }, async (evt) => {
+      if (evt.type === 'ai_thought') {
+        await this.emit('ai_thought', { agent: 'triager', status: evt.decision || 'thought', aiThought: evt.thought, model: evt.model, decision: evt.decision,
+          summary: `triager AI thought (${evt.model}): ${evt.thought}` });
+      } else if (evt.type === 'ai_waiting') {
+        await this.emit('ai_waiting', { agent: 'triager', status: 'waiting', summary: `AI waiting for Ollama (triager, attempt ${evt.attempt || 'final'}): ${evt.reason}. No deterministic fallback.` });
+      } else if (evt.type === 'ai_failed') {
+        await this.emit('ai_failed', { agent: 'triager', status: 'failed', error: evt.reason, summary: `AI FAILED - task blocked, not solved (triager): ${evt.reason}` });
+      } else {
+        await this.emit('ai_unavailable', { agent: 'triager', status: 'fallback', summary: `AI unavailable, deterministic fallback: ${evt.reason}` });
+      }
+    });
+    this.state.aiStatus = this.aiStatus();
+    return entry;
+  }
+
   async ensurePrBranch() {
     if (!this.state.createPr) return;
     const root = await gitRootOf(this.state.repositoryPath);
@@ -358,9 +375,8 @@ class ContinuousRun {
         // AI handoff chain for new work only (never on heartbeat/rescan).
         await this.think('scout', `Interpret these missing README commands and hand your reasoning to Triager: ${fresh.map((t) => t.command).join(', ')}`,
           { missing: scout.missing, scriptKeys: scout.scriptKeys });
-        const triagerThought = await this.think('triager', 'Classify each missing command and give per-task decisions in tasks[]. Build on Scout thought.',
-          { missing: scout.missing, scriptKeys: scout.scriptKeys, facts: fresh.map((t) => ({ command: t.command, risky: Boolean(t.extreme), proposedAction: t.proposedAction })) });
-        this.decisionOverrides = { ...(this.decisionOverrides || {}), ...applyTriagerThought(fresh, triagerThought, { required: this.brain.required === true, brain: this.brain }) };
+        const triagerThought = await this.thinkTriager(fresh, scout.scriptKeys);
+        this.decisionOverrides = { ...(this.decisionOverrides || {}), ...applyTriagerThought(fresh, triagerThought, { required: this.brain.required === true, brain: this.brain, scriptKeys: scout.scriptKeys }) };
         triage.summary = recountTriage(triage.tasks);
       }
       await this.emit('agent_completed', { agent: 'triager', status: 'completed', summary: `${triage.summary.safeAutoFix} safe auto-fix, ${triage.summary.proposeInPr || 0} propose in PR, ${triage.summary.extremeHumanApproval || 0} extreme approval.` });

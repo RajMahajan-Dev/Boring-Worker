@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { runContinuous } from './continuous.js';
 import { finalizePullRequest, preparePrBranch } from './pull-request.js';
+import { parsePorcelainLine } from './git-sync.js';
 
 function git(args, cwd) {
   return new Promise((resolve, reject) => {
@@ -52,9 +53,12 @@ test('auto-sync: remote README typo is fetched, solved, PR branch pushed by itse
   const brain = {
     enabled: true, available: true, model: 'stub', host: 'stub', calls: [],
     async ensure() { return true; },
-    async think({ agent }) {
+    async think({ agent, context }) {
       this.calls.push(agent);
-      return { ok: true, agent, model: 'stub', thought: `${agent} stub thought`, decision: 'accepted', confidence: 0.9, summary: null, tasks: [] };
+      const cmd = context?.command;
+      return { ok: true, agent, model: 'stub', thought: `${agent} stub thought`, confidence: 0.9, summary: null,
+        decision: cmd ? 'safe_auto_fix' : 'accepted',
+        tasks: cmd ? [{ command: cmd, decision: 'safe_auto_fix', targetScript: cmd.replace(/s$/, ''), reason: 'stub typo' }] : [] };
     }
   };
   const promise = runContinuous({
@@ -82,7 +86,7 @@ test('auto-sync: remote README typo is fetched, solved, PR branch pushed by itse
   assert.ok(!branchReadme.includes('npm run tests'), 'fix committed on PR branch');
   const mainReadme = await git(['show', 'origin/main:README.md'], worker);
   assert.ok(mainReadme.includes('npm run tests'), 'main untouched by agents');
-  await fs.rm(base, { recursive: true, force: true });
+  await fs.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 });
 
 test('auto-sync: dirty user tree blocks sync, nothing overwritten', async () => {
@@ -102,7 +106,7 @@ test('auto-sync: dirty user tree blocks sync, nothing overwritten', async () => 
   const readme = await fs.readFile(path.join(worker, 'README.md'), 'utf8');
   assert.ok(!readme.includes('npm run tests'), 'remote change not pulled over dirty tree');
   assert.strictEqual(result.counts.solved, 0);
-  await fs.rm(base, { recursive: true, force: true });
+  await fs.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 });
 
 test('pr: existing PR is updated, not duplicated (mock gh)', async () => {
@@ -135,5 +139,12 @@ if (args[0] === 'pr' && args[1] === 'list') {
   assert.strictEqual(second.status, 'pr_updated');
   assert.strictEqual(second.prUrl, 'https://example.com/pr/1');
   assert.strictEqual(JSON.parse(await fs.readFile(stateFile, 'utf8')).creates, 1, 'gh pr create called once');
-  await fs.rm(base, { recursive: true, force: true });
+  await fs.rm(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+});
+
+test('git-sync: porcelain filename keeps its first letter (package-lock.json)', () => {
+  assert.strictEqual(parsePorcelainLine(' M package-lock.json'), 'package-lock.json');
+  assert.strictEqual(parsePorcelainLine('M package-lock.json'), 'package-lock.json');
+  assert.strictEqual(parsePorcelainLine('?? new-file.js'), 'new-file.js');
+  assert.strictEqual(parsePorcelainLine('R  old.js -> new.js'), 'new.js');
 });

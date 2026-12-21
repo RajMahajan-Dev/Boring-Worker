@@ -32,7 +32,7 @@ function stubBrain(decisions = {}) {
         thought: `${agent} thought building on ${previousThoughts.length} previous`,
         decision: d.decision ?? 'accepted', confidence: 0.9,
         summary: agent === 'reporter' ? 'Marigold finished. AI agents solved the queue and verified the result.' : null,
-        tasks: d.tasks || []
+        tasks: (d.tasks || []).map((t) => ({ targetScript: t.decision === 'safe_auto_fix' ? t.command.replace(/s$/, '') : null, reason: 'stub', ...t }))
       };
     }
   };
@@ -44,7 +44,8 @@ test('ai-brain: think parses plain JSON from Ollama chat', async () => {
     const body = JSON.parse(init.body);
     assert.strictEqual(body.model, 'qwen2.5:3b');
     assert.strictEqual(body.stream, false);
-    assert.strictEqual(body.options.temperature, 0.2);
+    assert.strictEqual(body.options.temperature, 0);
+    assert.strictEqual(typeof body.format, 'object');
     return jsonResponse({ thought: 'tests looks like a typo of test', decision: 'safe_auto_fix', confidence: 0.8 });
   } });
   const r = await brain.think({ agent: 'triager', task: 'classify tests', context: {}, previousThoughts: [] });
@@ -231,4 +232,88 @@ test('continuous: Ollama failure writes morning report AI FAILED blocked', async
   assert.ok(result.markdown.includes('AI FAILED - task blocked'));
   assert.strictEqual(result.counts.solved, 0);
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('triager per-command: Raj case invalid JSON, thought-only, missing reports, then all solved', async () => {
+  const dir = await tempRepo(
+    'Run npm run tests. Run npm run reports. Run npm run dashboards.',
+    { test: 'x', report: 'x', dashboard: 'x' });
+  const chatBodies = [];
+  const replies = [
+    { thought: 'scout sees three plural typos', decision: 'accepted' },
+    'not json at all',
+    { thought: 'they look like typos but I forgot the decision' },
+    '```json\n{"Command":"tests","Decision":"Safe Auto Fix","target_script":"test","reason":"plural typo","thought":"tests is plural of test"}\n```',
+    // Batch-style reply with no decision for reports: must re-ask reports only.
+    { thought: 'tests already decided', tasks: [{ command: 'tests', decision: 'safe_auto_fix', targetScript: 'test' }] },
+    { command: 'reports', action: 'safe-fix', target: 'report', why: 'plural typo', reasoning: 'reports is plural of report' },
+    [{ cmd: 'dashboards', classification: 'SAFE_AUTO_FIX', replacement: 'dashboard', reason: 'plural typo', thought: 'dashboards is plural of dashboard' }],
+    { thought: 'fixer applies the three README typo fixes', decision: 'accepted' },
+    { thought: 'verifier confirms all commands exist now', decision: 'reviewed' },
+    { thought: 'reporter summary', decision: 'reviewed', summary: 'Marigold fixed tests, reports and dashboards in the README. All verified.' }
+  ];
+  const brain = createAiBrain({ ai: 'ollama', aiRetryDelayMs: 1, fetchImpl: async (url, init) => {
+    if (url.endsWith('/api/tags')) return { ok: true, json: async () => ({ models: [{ name: 'qwen2.5:3b' }] }) };
+    if (url.endsWith('/api/generate')) return { ok: true, json: async () => ({}) };
+    chatBodies.push(JSON.parse(init.body));
+    return jsonResponse(replies.shift());
+  } });
+  const events = [];
+  const result = await runPipeline(dir, { applySafe: true, aiBrain: brain, logDir: path.join(dir, '_logs'), onEvent: (e) => events.push(e) });
+  assert.strictEqual(result.status, 'passed', result.markdown);
+  assert.strictEqual(result.summary.appliedChanges, 3);
+  const readme = await fs.readFile(path.join(dir, 'README.md'), 'utf8');
+  assert.ok(readme.includes('npm run test.') && readme.includes('npm run report.') && readme.includes('npm run dashboard.'));
+  assert.deepStrictEqual(
+    result.results.triager.tasks.map((t) => [t.command, t.decision, t.aiTargetScript]),
+    [['tests', 'safe_auto_fix', 'test'], ['reports', 'safe_auto_fix', 'report'], ['dashboards', 'safe_auto_fix', 'dashboard']]);
+  // Truthful waiting, naming the exact missing field; no fallback solving.
+  const waiting = events.filter((e) => e.event === 'ai_waiting');
+  assert.ok(waiting.length >= 3, `expected >=3 ai_waiting, got ${waiting.length}`);
+  assert.ok(waiting.some((e) => e.summary.includes("no decision for 'reports'")));
+  assert.strictEqual(result.aiStatus.ai_status, 'working');
+  // Structured calls: temperature 0, JSON schema, one command per triager call.
+  const triageBodies = chatBodies.filter((b) => b.messages[1].content.includes('Classify ONLY'));
+  assert.ok(triageBodies.length >= 6);
+  for (const b of triageBodies) {
+    assert.strictEqual(b.options.temperature, 0);
+    assert.deepStrictEqual(b.format.required, ['command', 'decision', 'targetScript', 'reason', 'thought']);
+    assert.ok(b.messages[1].content.includes('"command":"demo","decision":"propose_in_pr"'));
+  }
+  assert.ok(triageBodies.some((b) => b.messages[1].content.includes('CORRECTION') && b.messages[1].content.includes('decision')));
+  await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('triager per-command: invalid targetScript re-asks that command, guard blocks risky', async () => {
+  const { collectTriagerThoughts, applyTriagerThought } = await import('./ai-brain.js');
+  const replies = [
+    { command: 'tests', decision: 'safe_auto_fix', targetScript: 'nope', reason: 'typo', thought: 'tests typo' },
+    { command: 'tests', decision: 'safe_auto_fix', targetScript: 'test', reason: 'typo of test', thought: 'tests is plural of test' },
+    { command: 'deploy', decision: 'safe_auto_fix', targetScript: 'test', reason: 'model error', thought: 'deploy looks fixable' }
+  ];
+  const prompts = [];
+  const brain = createAiBrain({ ai: 'ollama', aiRetryDelayMs: 1, fetchImpl: async (url, init) => {
+    prompts.push(JSON.parse(init.body).messages[1].content);
+    return jsonResponse(replies.shift());
+  } });
+  brain.available = true;
+  const thoughts = []; const waiting = [];
+  const tasks = [
+    { command: 'tests', decision: 'safe_auto_fix', reason: 'det' },
+    { command: 'deploy', decision: 'extreme_human_approval', reason: 'det' }
+  ];
+  const agg = await collectTriagerThoughts(brain, thoughts, { tasks, scriptKeys: ['test'] }, async (e) => waiting.push(e));
+  assert.ok(prompts[1].includes('CORRECTION') && prompts[1].includes('targetScript'));
+  assert.ok(waiting.some((e) => e.type === 'ai_waiting' && e.reason.includes('targetScript')));
+  applyTriagerThought(tasks, agg, { required: true, brain, scriptKeys: ['test'] });
+  assert.strictEqual(tasks[0].decision, 'safe_auto_fix');
+  assert.strictEqual(tasks[0].aiTargetScript, 'test');
+  assert.strictEqual(tasks[1].decision, 'extreme_human_approval', 'safety guard overrides AI safe for deploy');
+  assert.strictEqual(tasks[1].safetyBlocked, true);
+});
+
+test('parseAiJson: markdown, prose, array and trailing commas', () => {
+  assert.deepStrictEqual(parseAiJson('```json\n[{"command":"tests",}]\n```'), [{ command: 'tests' }]);
+  assert.deepStrictEqual(parseAiJson('Answer: {"thought":"x","decision":"propose_in_pr"} done'),
+    { thought: 'x', decision: 'propose_in_pr' });
 });
