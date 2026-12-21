@@ -34,6 +34,8 @@ Real proof on this repo: Scout found a `build` command in the README while the r
 - `npm test` — full test suite (see count in test output; AI/sync/control tests use stubbed Ollama and temp git remotes, no network needed)
 - `npm run dashboard:build` — build the React dashboard
 - `npm run dashboard` — dashboard at http://127.0.0.1:4173
+- `npm run cloud:backfill` — upload existing logs/runs history to Supabase once (deduped)
+- `npm run cloud:status` — truthful cloud sync status (configured/connected/failed, pending, last sync)
 - `node src/omega-cli.js continuous examples/sample-service --seconds 0` — continuous dry-run, `pr_ready` (`demo` proposed in a PR, no approval gate)
 - `node src/omega-cli.js continuous examples/typo-service --seconds 0` — continuous dry-run, `fix_pending` (plans `tests` -> `test`, edits nothing)
 - `node src/omega-cli.js continuous . --seconds 0 --ai ollama` — continuous dry-run short test on the real repo root with Ollama AI thoughts
@@ -56,6 +58,23 @@ Recommended: PR mode. Agents solve every safe task immediately on a `nightshift/
 ## Auto-sync with the remote repo
 
 In Continuous Mode with `--create-pr` (or `--apply-safe`), Marigold **auto-syncs**: every sync interval (`--sync-minutes`, default 1; `--no-sync` disables; `--base-branch` overrides the detected base, default `main`) it runs `git fetch origin`. When `origin/main` has new commits it logs `remote_update` with the commit range and changed files, updates the local base **safely** (fast-forward only, or merge into the `nightshift/<runId>` PR branch), rescans immediately, solves new tasks one by one with the AI handoff chain, then pushes the PR branch and creates or updates the PR by itself (`gh pr create`, or `pr_updated` when a PR already exists — never a duplicate). Agents never push or merge `main`, never force, and never overwrite uncommitted user changes: a dirty tree, divergence, or merge conflict logs `sync_blocked` with the reason and Marigold keeps watching and solving local work. Dry-run mode never pulls.
+
+## Cloud database (Supabase, free)
+
+Marigold mirrors **everything** to a free Supabase Postgres database: every event/log line, heartbeats, AI thoughts and handoffs, runs, tasks with severity/status, metrics snapshots (once a minute), morning reports and spoken summaries, PR info, AI status, and repo status. Local JSONL in `logs/` and `runs/` stays the on-disk source of truth; cloud sync is queued, batched, retried with backoff, and never blocks solving. Offline records wait in `logs/cloud-queue.jsonl` and flush on the next start. Secrets are redacted before upload. Without a key the project runs local-only and the dashboard truthfully shows cloud `not_configured` — no dummy data.
+
+Tables (see `supabase/schema.sql`): `marigold_events`, `marigold_runs`, `marigold_tasks`, `marigold_reports`, all with indexes and row-level security. The `service_role` key bypasses RLS and must live only in local `.env` — never commit it, never paste it in chat, never put it in frontend code. The anon key fallback is write-only (insert/update policies, no select/delete).
+
+Setup (once):
+
+1. Create a free project at https://supabase.com (New project, free tier, set a database password and keep it safe).
+2. In the Supabase dashboard open **SQL Editor**, paste the whole `supabase/schema.sql` file, and click **Run**.
+3. Open **Project Settings -> API** and copy the **Project URL** and the **service_role** key.
+4. In this project folder create `.env` (copy `.env.example`) and fill `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`. Do not paste the key in chat.
+5. Upload existing history once: `npm run cloud:backfill` (deduped by event id/hash, safe to re-run).
+6. Check status any time: `npm run cloud:status`. The dashboard Queue page shows the same live cloud state, pending count, and last sync.
+
+Set `MARIGOLD_CLOUD_SYNC=off` in `.env` to disable cloud sync completely.
 
 ## Dashboard
 

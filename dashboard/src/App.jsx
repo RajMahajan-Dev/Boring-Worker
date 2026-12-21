@@ -285,7 +285,8 @@ function Queue({ d, control, onView }) {
       ['Heartbeat', d.lastHeartbeat ? 'Repo checked' : 'No heartbeat yet', time(d.lastHeartbeat), d.lastHeartbeat ? 'Completed' : 'Waiting'],
       ['SonarQube Scout', d.sonarIssues === null ? 'Skipped (no SONAR_TOKEN)' : `${d.sonarIssues} issues`, '—', d.sonarIssues === null ? 'Waiting' : 'Completed'],
       ['Success rate', d.metrics.successRate == null ? 'No finished runs yet' : `${Math.round(d.metrics.successRate*100)}% (${d.metrics.successfulRuns}/${d.metrics.finishedRuns} runs)`, time(d.metrics.runStartedAt), d.metrics.successRate == null ? 'Waiting' : 'Completed'],
-      ['Broken links', d.brokenLinks === null ? 'Not checked yet' : `${d.brokenLinks} broken`, '—', d.brokenLinks === null ? 'Waiting' : 'Completed']
+      ['Broken links', d.brokenLinks === null ? 'Not checked yet' : `${d.brokenLinks} broken`, '—', d.brokenLinks === null ? 'Waiting' : 'Completed'],
+      ['Cloud DB (Supabase)', d.metrics.cloud ? `${title(d.metrics.cloud.state)} · pending ${fmt(d.metrics.cloud.pending)}` : 'Not configured', time(d.metrics.cloud?.lastSyncAt), d.metrics.cloud?.connected ? 'Completed' : 'Waiting']
     ]} /></>;
 }
 function LiveActivity({ d, onView }) {

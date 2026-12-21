@@ -2,6 +2,7 @@ import { runNightShift, resumeNightShift } from './omega-workflow.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
+import { queueCloudEvent } from './cloud-db.js';
 const resolveDir = (dir, fallback) => { const v = typeof dir === 'string' && dir && !dir.includes('\0') ? dir : fallback; return safeJoinInside(process.cwd(), v) || safeJoinInside(path.parse(path.resolve(v)).root, path.resolve(v)); };
 
 /**
@@ -216,6 +217,7 @@ function generateLaunchSummary(launchId, runResults, endTime) {
 
 async function writeLaunchLog(logPath, entry) {
   await fs.appendFile(logPath, JSON.stringify(entry) + '\n');
+  queueCloudEvent(entry);
 }
 
 /**

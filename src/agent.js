@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
+import { queueCloudEvent } from './cloud-db.js';
 
 /**
  * Scout Agent Definition for Future AGI Omega integration.
@@ -13,6 +14,7 @@ export async function logEvent(action, details, logFilePath = 'logs/event.log') 
     await fs.mkdir(path.dirname(safeLogPath), { recursive: true });
     const logEntry = JSON.stringify({ timestamp: new Date().toISOString(), action, details }) + '\n';
     await fs.appendFile(safeLogPath, logEntry, 'utf8');
+    queueCloudEvent({ timestamp: new Date().toISOString(), event: action, agent: 'scout', summary: typeof details === 'string' ? details : '', details });
   } catch (err) {
     // Non-blocking log failure handling
   }

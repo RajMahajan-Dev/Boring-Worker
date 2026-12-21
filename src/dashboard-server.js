@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { runPipeline } from './pipeline.js';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
+import { getCloudDb, queueCloudEvent } from './cloud-db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -220,8 +221,10 @@ app.get('/api/logs', async (req, res) => {
       successRate: finishedRuns.length ? successfulRuns / finishedRuns.length : null,
       runElapsedMs: runStartedAt ? Math.max(0, (runFinishedAt ? new Date(runFinishedAt).getTime() : now) - new Date(runStartedAt).getTime()) : null,
       runStartedAt,
-      runFinishedAt
+      runFinishedAt,
+      cloud: await getCloudDb().statusWithQueueFile()
     };
+    void getCloudDb().enqueueMetrics({ ...metrics, cloud: undefined }, continuousState?.runId || latestResult?.runId || null).catch(() => {});
 
     res.json({
       events: recentEvents,
@@ -268,6 +271,7 @@ app.post('/api/decision', async (req, res) => {
     const logFilePath = safeJoinInside(LOGS_DIR, `nightshift-${date}.jsonl`);
     await fs.mkdir(path.dirname(logFilePath), { recursive: true });
     await fs.appendFile(logFilePath, JSON.stringify(event) + '\n', 'utf8');
+    queueCloudEvent(event);
     res.json(event);
   } catch (err) {
     console.error('Decision log error:', err);

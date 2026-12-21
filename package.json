@@ -18,7 +18,9 @@
     "omega:run": "node src/omega-cli.js run",
     "omega:resume": "node src/omega-cli.js resume",
     "omega:launch": "node src/omega-cli.js launch",
-    "omega:continuous": "node src/omega-cli.js continuous"
+    "omega:continuous": "node src/omega-cli.js continuous",
+    "cloud:backfill": "node src/cloud-backfill.js",
+    "cloud:status": "node src/cloud-backfill.js --status"
   },
   "keywords": [
     "github",

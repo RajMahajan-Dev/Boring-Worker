@@ -1,4 +1,5 @@
 import { createOmega, createAgentFlow, createProviderFromModel, defineTool, agent } from '@future-agi/omega-core';
+import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
 import { workflowRunRecord, nowIso } from '@future-agi/omega-core';
 
 import fs from 'node:fs/promises';
@@ -199,6 +200,8 @@ export async function runNightShift(options = {}) {
   
   const jsonlLine = JSON.stringify({ timestamp: nowIso(), runId: runIdValue, status: 'completed', summary: pipelineResult?.summary || {} }) + '\n';
   await fs.appendFile(safeJoinInside(logDir, 'runs.jsonl'), jsonlLine);
+  queueCloudEvent(JSON.parse(jsonlLine));
+  queueCloudResult({ ...pipelineResult, runId: runIdValue });
 
   return finalResult;
 }

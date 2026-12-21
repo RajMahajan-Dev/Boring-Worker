@@ -11,6 +11,7 @@ import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path
 import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
 import { runScoutExtras, formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
+import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -142,6 +143,8 @@ class ContinuousRun {
     const date = entry.timestamp.split('T')[0];
     await fs.appendFile(safeJoinInside(this.logsDir, `nightshift-${date}.jsonl`), line, 'utf8');
     await this.checkpoint();
+    queueCloudEvent(entry);
+    if (['run_started','run_completed','run_failed','run_stopped','run_interrupted','pull_request'].includes(event)) queueCloudResult({ ...this.state, counts: continuousCounts(this.state) });
     if (typeof this.options.onEvent === 'function') {
       try { this.options.onEvent(entry); } catch { /* listener errors never stop solving */ }
     }
@@ -607,6 +610,7 @@ class ContinuousRun {
       await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
       await fs.mkdir(this.logsDir, { recursive: true });
       await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
+      queueCloudResult(finalResult);
       await this.emit(status === 'interrupted' ? 'run_interrupted' : status === 'stopped' ? 'run_stopped' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, proposed ${c.proposed}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
       await this.checkpoint();
       return finalResult;
@@ -628,6 +632,7 @@ class ContinuousRun {
         await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(failResult, null, 2), 'utf8');
         await fs.mkdir(this.logsDir, { recursive: true });
         await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(failResult, null, 2), 'utf8');
+        queueCloudResult(failResult);
         await this.emit('run_failed', { status: this.state.status, summary: aiFailed ? `AI FAILED - task blocked, not solved: ${err.message}` : `Continuous mode failed: ${err.message}`, error: err.message });
         if (aiFailed) { await this.checkpoint(); return failResult; }
       } catch { /* keep original error */ }

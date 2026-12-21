@@ -10,6 +10,7 @@ import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-reques
 import { resolveRepositoryPath, safeJoinInside, resolveFileInsideRoot } from './safe-path.js';
 import { createAiBrain, collectThought, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { runScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
+import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
 
 
 function generateRunId() {
@@ -139,7 +140,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     }
   };
 
-  const log = async (entry) => { const s = aiStatus(); Object.assign(entry, { ai_status: s.ai_status, aiStatus: s, model: entry.model ?? s.model, aiLastError: s.lastError }); const err = await writeLogEntry(entry, logFilePath); emit(entry); return err; };
+  const log = async (entry) => { const s = aiStatus(); Object.assign(entry, { ai_status: s.ai_status, aiStatus: s, model: entry.model ?? s.model, aiLastError: s.lastError }); const err = await writeLogEntry(entry, logFilePath); queueCloudEvent(entry); emit(entry); return err; };
   const decision = async (fromAgent, toAgent, decisionValue, summary) => {
     const entry = { ...createLogEntry(runId, 'decision', fromAgent, decisionValue, repositoryPath, mode, null, summary), decision: decisionValue, fromAgent, toAgent, message: summary };
     await log(entry);
@@ -510,6 +511,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     await fs.mkdir(safeLogDir, { recursive: true });
     await fs.writeFile(safeJoinInside(safeLogDir, 'latest-result.json'), JSON.stringify(finalObject, null, 2), 'utf8');
   } catch { /* dashboard falls back to logs */ }
+  queueCloudResult(finalObject);
   await decision('verifier', status === 'blocked' ? 'human' : 'reporter', status === 'blocked' ? 'rerouted' : 'accepted', status === 'blocked' ? 'Extreme case rerouted to Human Gate.' : 'Verifier result accepted by Reporter.');
   return finalObject;
 }
