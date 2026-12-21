@@ -415,6 +415,10 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [period, setPeriod] = useState('Live data');
   const [brand, setBrand] = useState('Boring-Worker');
+  const [repoLink, setRepoLink] = useState('');
+  const [repositories, setRepositories] = useState([{ repositoryPath: '.', label: 'Boring-Worker (this repo)' }]);
+  const [selectedRepo, setSelectedRepo] = useState(() => { try { return localStorage.getItem('marigold-selected-repo') || '.'; } catch { return '.'; } });
+  const [repoStatus, setRepoStatus] = useState('');
   const [modal, setModal] = useState('');
   const [view, setView] = useState(null);
   const [toast, setToast] = useState('');
@@ -425,11 +429,16 @@ export default function App() {
 
   const load = useCallback(async (quiet = false) => {
     try {
-      const [logs, ctrl] = await Promise.all([
+      const [logs, ctrl, repos] = await Promise.all([
         fetch('/api/logs').then((r) => { if (!r.ok) throw new Error('logs'); return r.json(); }),
-        fetch('/api/control/status').then((r) => r.ok ? r.json() : null).catch(() => null)
+        fetch('/api/control/status').then((r) => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/repositories').then((r) => r.ok ? r.json() : null).catch(() => null)
       ]);
       setData(logs); setControl(ctrl); setError('');
+      if (repos?.repositories?.length) {
+        setRepositories(repos.repositories);
+        if (repos.selected && repos.repositories.some((r) => r.repositoryPath === repos.selected)) setSelectedRepo(repos.selected);
+      }
       if (!quiet) { setToast('Dashboard data refreshed'); setTimeout(() => setToast(''), 2200); }
     } catch { setError('Cannot reach Marigold server. Start: npm run dashboard'); }
   }, []);
@@ -438,7 +447,7 @@ export default function App() {
   const onControl = async (action) => {
     try {
       const res = await fetch('/api/control', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(action === 'start' ? { action, hours: 6, repositoryPath: '.', createPr: true } : { action }) });
+        body: JSON.stringify(action === 'start' ? { action, hours: 6, repositoryPath: selectedRepo, createPr: true } : { action }) });
       const body = await res.json().catch(() => ({}));
       setToast(body.message || body.error || action); setTimeout(() => setToast(''), 3000); load(true);
     } catch { setToast('Control failed — server not reachable'); setTimeout(() => setToast(''), 3000); }
@@ -448,6 +457,29 @@ export default function App() {
       body: JSON.stringify({ runId: d.runId, command, decision }) }).catch(() => null);
     setToast(res?.ok ? `Extreme task ${decision === 'allow' ? 'allowed' : 'denied'}: ${command}` : 'Decision failed');
     setTimeout(() => setToast(''), 3000); load(true);
+  };
+  const onAddRepo = async () => {
+    setRepoStatus('Cloning / updating repository...');
+    try {
+      const res = await fetch('/api/repositories', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repository: repoLink }) });
+      const body = await res.json().catch(() => ({}));
+      if (body.repositories?.length) setRepositories(body.repositories);
+      if (res.ok && body.repositoryPath) {
+        setSelectedRepo(body.repositoryPath);
+        try { localStorage.setItem('marigold-selected-repo', body.repositoryPath); } catch { /* private mode */ }
+        setRepoLink('');
+      }
+      setRepoStatus(body.message || body.error || 'Repository add failed');
+      load(true);
+    } catch { setRepoStatus('Repository add failed — server not reachable'); }
+  };
+  const onSelectRepo = async (value) => {
+    setSelectedRepo(value);
+    try { localStorage.setItem('marigold-selected-repo', value); } catch { /* private mode */ }
+    const res = await fetch('/api/repositories', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ select: value }) }).catch(() => null);
+    setRepoStatus(res?.ok ? `Selected repository: ${value === '.' ? 'Boring-Worker (this repo)' : value}. Start run will use it.` : 'Select failed');
   };
   const onSpeak = () => {
     if (!d.spoken || !window.speechSynthesis) return;
@@ -493,7 +525,16 @@ export default function App() {
         <p>Customize your Marigold workspace.</p>
         <label className="setting-row">Dark appearance <input type="checkbox" checked={dark} onChange={(e) => setDark(e.target.checked)} /></label>
         <label className="setting-row">Compact sidebar <input type="checkbox" checked={collapsed} onChange={(e) => setCollapsed(e.target.checked)} /></label>
-        <label className="setting-row">Repository <input className="setting-input" value={brand} onChange={(e) => setBrand(e.target.value)} /></label>
+        <label className="setting-row">Repository
+          <select className="setting-input" value={selectedRepo} onChange={(e) => onSelectRepo(e.target.value)}>
+            {repositories.map((r) => <option key={r.repositoryPath} value={r.repositoryPath}>{r.label}</option>)}
+          </select></label>
+        <label className="setting-row">Add repository link
+          <input className="setting-input" value={repoLink} onChange={(e) => setRepoLink(e.target.value)}
+            placeholder="https://github.com/owner/repo" /></label>
+        <button className="primary-button" onClick={onAddRepo}>Add repository</button>
+        {repoStatus && <p>{repoStatus}</p>}
+        <p>Selected: {selectedRepo === '.' ? 'Boring-Worker (this repo)' : selectedRepo}. Start run uses this repository. Public repos clone directly; private repos use your existing git/gh login.</p>
         <button className="primary-button modal-done" onClick={() => setModal('')}>Save settings</button></>
       : <>
         <p>Marigold: five Omega agents fix boring repo tasks overnight and open a PR.</p>

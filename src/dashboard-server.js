@@ -9,6 +9,7 @@ import { runPipeline } from './pipeline.js';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 import { getCloudDb, queueCloudEvent } from './cloud-db.js';
 import { buildActivitySeries } from './chart-series.js';
+import { addRepository, listRepositories, parseGitHubRepo } from './repo-link.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -51,11 +52,44 @@ export function discoverRepositories(root = PROJECT_ROOT) {
   scan(root, '', 1);
   return found;
 }
-export function validateRepositoryPath(repoPath) {
+export function validateRepositoryPath(repoPath, root = PROJECT_ROOT) {
   if (!repoPath || typeof repoPath !== 'string' || repoPath.length > 300) return null;
   const key = repoPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  return discoverRepositories().get(key) ?? null;
+  return discoverRepositories(root).get(key) ?? null;
 }
+
+const REPO_STATE_FILE = () => safeJoinInside(LOGS_DIR, 'repositories.json');
+async function repoState() {
+  const saved = await readJsonSafe(REPO_STATE_FILE()).catch(() => null);
+  const repositories = await listRepositories(PROJECT_ROOT, discoverRepositories);
+  const selected = repositories.some((r) => r.repositoryPath === saved?.selected) ? saved.selected : '.';
+  return { repositories, selected };
+}
+app.get('/api/repositories', async (req, res) => {
+  res.json(await repoState());
+});
+app.post('/api/repositories', async (req, res) => {
+  const input = req.body?.repository || req.body?.url || '';
+  if (req.body?.select) {
+    const selected = validateRepositoryPath(req.body.select);
+    if (!selected) return res.status(400).json({ error: 'Unknown repository. Add it first, then select it.' });
+    const key = req.body.select.replace(/\\/g, '/').replace(/^\.\//, '');
+    await fs.mkdir(LOGS_DIR, { recursive: true });
+    await fs.writeFile(REPO_STATE_FILE(), JSON.stringify({ selected: key }, null, 2));
+    return res.json({ ok: true, selected: key, ...(await repoState()) });
+  }
+  if (!parseGitHubRepo(input)) {
+    return res.status(400).json({ error: 'Enter a GitHub repo link like https://github.com/owner/repo or owner/repo.' });
+  }
+  const result = await addRepository(input, { projectRoot: PROJECT_ROOT });
+  if (!result.ok) return res.status(422).json(result);
+  const ready = validateRepositoryPath(result.repositoryPath);
+  await fs.mkdir(LOGS_DIR, { recursive: true });
+  await fs.writeFile(REPO_STATE_FILE(), JSON.stringify({ selected: result.repositoryPath, slug: result.slug }, null, 2));
+  return res.json({ ...result, ready: Boolean(ready),
+    message: ready ? result.message : `${result.slug} cloned, but it has no README.md + package.json, so Marigold cannot run on it yet.`,
+    ...(await repoState()) });
+});
 
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', service: 'nightshift-dashboard' });

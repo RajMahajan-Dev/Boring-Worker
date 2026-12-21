@@ -12,3 +12,4 @@ runs/
 .omega/
 *.log
 .env
+repos/
