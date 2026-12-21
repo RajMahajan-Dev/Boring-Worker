@@ -43,6 +43,14 @@ export function extractCommands(content) {
   return Array.from(commands);
 }
 
+export function commandLineLocations(content) {
+  const locations = {};
+  String(content || '').split(/\r?\n/).forEach((line, i) => {
+    for (const cmd of extractCommands(line)) (locations[cmd] ||= []).push(i + 1);
+  });
+  return locations;
+}
+
 export async function scoutRepository(dirPath = '.') {
   const repoRoot = resolveRepositoryPath(dirPath);
   if (!repoRoot) throw new Error('Invalid repositoryPath: must be an existing directory.');
@@ -88,6 +96,7 @@ export async function scoutRepository(dirPath = '.') {
   return {
     readmeCommands,
     scriptKeys,
-    missing: Array.from(new Set(missing))
+    missing: Array.from(new Set(missing)),
+    commandLocations: commandLineLocations(readmeContent)
   };
 }

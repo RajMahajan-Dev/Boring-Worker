@@ -364,6 +364,7 @@ export async function runPipeline(repositoryPath, options = {}) {
     };
     const reporterThought = await think('reporter', 'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful.',
       { status: verifierResult.status, mode, triageSummary: triageResult.summary, fixSummary: fixResult.summary, missing: scoutResult.missing, sonarIssues: scoutExtras?.counts.sonarIssues || 0, brokenLinks: scoutExtras?.counts.brokenLinks || 0 });
+    precomputed.aiStatus = aiStatus();
     reportResult = await generateReport(safeRepositoryPath, false, precomputed, mode);
     reportResult.aiSummary = validSpokenSummary(reporterThought?.summary);
     const reporterEndTime = Date.now();
@@ -444,30 +445,43 @@ export async function runPipeline(repositoryPath, options = {}) {
   if (createPr && prContext?.ok) {
     const needsReportFile = (triageResult.summary.proposeInPr || 0) > 0 || (triageResult.summary.extremeHumanApproval || 0) > 0 || (scoutExtras?.findings.length || 0) > 0;
     let reportFile = null;
-    if (needsReportFile) {
-      reportFile = 'nightshift-report.md';
-      await fs.writeFile(safeJoinInside(prContext.root, reportFile), finalMarkdown, 'utf8');
-    }
     const relReadme = path.relative(prContext.root, safeJoinInside(safeRepositoryPath, 'README.md'));
-    const files = [...new Set([relReadme, reportFile].filter(Boolean))];
-    pullRequest = await finalizePullRequest(prContext, {
-      runId, ghCommand,
-      title: `Night Shift: README maintenance (${status})`,
-      body: buildPrBody({ runId, status, summary: fullResult.summary, markdown: finalMarkdown, tasks: [...triageResult.tasks, ...(scoutExtras?.findings || []).map((f) => ({ command: f.title, decision: 'propose_in_pr', suggestion: `${f.detail}. ${f.suggestion}` }))] }),
-      files
-    });
+    const files = [...new Set([relReadme, needsReportFile ? 'nightshift-report.md' : null].filter(Boolean))];
+    const prTasks = [...triageResult.tasks, ...(scoutExtras?.findings || []).map((f) => ({ ...f, decision: 'propose_in_pr' }))];
+    const fixedItems = (fixResult.changes || []).map((c) => ({ ...c, applied: Boolean(c.applied) }));
+    const doFinalize = async (md, prText) => {
+      if (needsReportFile) {
+        reportFile = 'nightshift-report.md';
+        await fs.writeFile(safeJoinInside(prContext.root, reportFile), md, 'utf8');
+      }
+      return finalizePullRequest(prContext, {
+        runId, ghCommand,
+        title: `Night Shift: README maintenance (${status})`,
+        body: buildPrBody({ runId, status, summary: fullResult.summary, markdown: md, tasks: prTasks, fixed: fixedItems, aiStatus: aiStatus(), prText }),
+        files
+      });
+    };
+    // First pass: truthful "not created yet", never a placeholder in PR/report.
+    let mdForPr = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, `not created yet (branch ${prContext.branch})`);
+    pullRequest = await doFinalize(mdForPr, `not created yet (branch ${prContext.branch})`);
+    if (pullRequest.prUrl) {
+      // Second pass with the real PR link in report file + PR body.
+      finalMarkdown = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, pullRequest.prUrl);
+      const ctx2 = await preparePrBranch(safeRepositoryPath, runId);
+      if (ctx2.ok) {
+        prContext = ctx2;
+        const updated = await doFinalize(finalMarkdown, pullRequest.prUrl);
+        if (updated.prUrl || updated.status === 'pr_updated') pullRequest = { ...updated, prUrl: updated.prUrl || pullRequest.prUrl };
+      }
+    } else {
+      finalMarkdown = mdForPr;
+    }
     await log(createLogEntry(runId, 'pull_request', 'reporter', pullRequest.status, repositoryPath, mode, null,
       pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}` : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}`));
-    finalMarkdown = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, pullRequest.prUrl || `${pullRequest.status} on branch ${pullRequest.branch}`);
-    finalMarkdown += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
-    if (reportFile) {
-      // Morning report on disk now carries the real PR link (the committed
-      // copy had the placeholder; next PR update carries the link too).
-      try { await fs.writeFile(safeJoinInside(prContext.root, reportFile), finalMarkdown, 'utf8'); } catch { /* report file update is best-effort */ }
-    }
+    finalMarkdown += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : `- PR: not created yet (branch ${pullRequest.branch})\n`}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
   }
 
-  finalMarkdown = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, 'not created in this run');
+  finalMarkdown = finalMarkdown.replaceAll(PR_URL_PLACEHOLDER, 'not created yet');
   const finalObject = {
     agent: 'nightshift',
     status,
@@ -499,6 +513,7 @@ export async function runPipeline(repositoryPath, options = {}) {
       appliedChanges: fixResult.summary.applied || 0,
       sonarIssues: scoutExtras?.counts.sonarIssues || 0,
       brokenLinks: scoutExtras?.counts.brokenLinks || 0,
+          projectIssues: scoutExtras?.counts.projectIssues || 0,
       linksChecked: scoutExtras?.counts.linksChecked || 0
     },
     scoutExtras,

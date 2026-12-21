@@ -11,7 +11,7 @@ function normalizeInput(input) {
   if (!input || typeof input !== 'object') return { missing: null };
   const missing = input.missing ?? input.missingCommands;
   const scriptKeys = input.scriptKeys ?? input.packageScripts ?? [];
-  return { missing, scriptKeys };
+  return { missing, scriptKeys, commandLocations: input.commandLocations || {} };
 }
 
 function isTypoOrVariant(missingCmd, scriptKeys) {
@@ -46,7 +46,7 @@ function createTask(command, decision, priority, reason, proposedAction, require
 
 export function triageScoutResult(scoutResult) {
   const normalized = normalizeInput(scoutResult);
-  const { missing, scriptKeys } = normalized;
+  const { missing, scriptKeys, commandLocations } = normalized;
   
   if (!Array.isArray(missing)) {
     return {
@@ -85,6 +85,8 @@ export function triageScoutResult(scoutResult) {
   let ignore = 0;
   
   for (const cmd of uniqueMissing) {
+    const lines = commandLocations[cmd] || [];
+    const loc = { file: 'README.md', line: lines[0] ?? null, lines };
     if (isRiskyCommand(cmd)) {
       tasks.push(createTask(
         cmd,
@@ -93,7 +95,7 @@ export function triageScoutResult(scoutResult) {
         `Command '${cmd}' is risky or destructive. Extreme case: a human must approve before anything is proposed or run.`,
         'Extreme human approval required. Never invent, auto-fix, or run this command.',
         true,
-        { extreme: true }
+        { extreme: true, ...loc }
       ));
       extremeHumanApproval++;
       continue;
@@ -107,7 +109,8 @@ export function triageScoutResult(scoutResult) {
         'medium',
         `README mentions 'npm run ${cmd}' but package.json has '${matchedScript}' which appears to be the intended command (typo or singular/plural variant).`,
         `Update README command from 'npm run ${cmd}' to 'npm run ${matchedScript}'.`,
-        false
+        false,
+        { ...loc }
       ));
       safeAutoFix++;
       continue;
@@ -120,7 +123,7 @@ export function triageScoutResult(scoutResult) {
       `README mentions 'npm run ${cmd}', but package.json has no '${cmd}' script. No approval gate: propose it in a pull request for the maintainer to review before merging.`,
       `Propose in PR: maintainer adds a real '${cmd}' script, points README to an existing script, or removes the line. No executable script is invented.`,
       false,
-      { extreme: false, suggestion: `Maintainer: add a real "${cmd}" script, or update the README line before merging.` }
+      { extreme: false, ...loc, suggestion: `Maintainer: add a real "${cmd}" script, or update the README line before merging.` }
     ));
     proposeInPr++;
   }

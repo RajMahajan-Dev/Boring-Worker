@@ -5,6 +5,7 @@ import { fixRepository } from './fixer.js';
 import { verifyRepository } from './verifier.js';
 import { resolveRepositoryPath } from './safe-path.js';
 import { formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
+import { formatSimpleReport, wrapDetails } from './simple-report.js';
 
 
 function formatList(items) {
@@ -50,12 +51,17 @@ function generateNextAction(verifierStatus, triageResult, fixResult, repositoryP
   return 'Fix the reported error, then run Reporter again.';
 }
 
-function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierResult, mode = 'dry-run', timeline = null, scoutExtras = null) {
+function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierResult, mode = 'dry-run', timeline = null, scoutExtras = null, aiStatus = null) {
   const status = verifierResult.status;
   const headline = generateHeadline(status, triageResult, fixResult);
   const nextAction = generateNextAction(status, triageResult, fixResult, repoPath);
   
+  const fixed = (fixResult.changes || []).map((c) => ({ ...c, applied: Boolean(c.applied) }));
+  const decide = [...triageResult.tasks.filter((t) => t.decision === 'propose_in_pr'), ...(scoutExtras?.findings || [])];
+  const blocked = triageResult.tasks.filter((t) => t.decision === 'extreme_human_approval');
   let md = `# Marigold Report\n\n`;
+  md += formatSimpleReport({ fixed, decide, blocked, status, aiStatus, prText: PR_URL_PLACEHOLDER });
+  md += '<details>\n<summary>Details: AI thoughts, logs and safety</summary>\n\n';
   md += `Repository: ${repoPath}\n`;
   md += `Status: ${status}\n`;
   md += `Mode: ${mode}\n`;
@@ -130,7 +136,7 @@ function buildMarkdown(repoPath, scoutResult, triageResult, fixResult, verifierR
   md += `- No missing script was invented.\n`;
   md += `- Unknown commands are proposed in a pull request; maintainer reviews before merging. Human approval is only for extreme risky commands.\n`;
   md += `- No target-repository command was run.\n`;
-  
+  md += `\n</details>\n`;
   return md;
 }
 
@@ -235,7 +241,7 @@ export async function generateReport(repositoryPath, jsonOutput = false, precomp
     }
   }
   
-  const markdown = buildMarkdown(repositoryPath, scoutResult, triageResult, fixResult, verifierResult, mode, timeline, precomputed?.scoutExtras || null);
+  const markdown = buildMarkdown(repositoryPath, scoutResult, triageResult, fixResult, verifierResult, mode, timeline, precomputed?.scoutExtras || null, precomputed?.aiStatus || null);
   
   const summary = {
     missingCommands: scoutResult.missing || [],

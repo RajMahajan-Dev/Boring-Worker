@@ -418,6 +418,7 @@ async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
 export async function collectThought(brain, aiThoughts, { agent, task, context, validate = null, maxAttempts = 8 }, onThought) {
   if (!brain || brain.enabled === false) return null;
   if (brain.available === false && !brain.required) return null;
+  const statsBefore = JSON.stringify(brain.aiStats?.[agent] || null);
   let result;
   try {
     result = await brain.think({ agent, task, context, previousThoughts: aiThoughts, validate, maxAttempts,
@@ -433,7 +434,8 @@ export async function collectThought(brain, aiThoughts, { agent, task, context, 
   if (!result?.ok) {
     brain.available = false;
     brain.unavailableReason = result?.reason || 'AI thought failed.';
-    noteAi(brain, agent, 'failed', brain.unavailableReason);
+    // brain.think already counted this; only note for stub brains that don't.
+    if (JSON.stringify(brain.aiStats?.[agent] || null) === statsBefore) noteAi(brain, agent, 'failed', brain.unavailableReason);
     if (brain.required) {
       if (onThought) await onThought({ type: 'ai_failed', agent, model: brain.model, reason: brain.unavailableReason });
       throw aiFailedError(agent, brain.unavailableReason);
@@ -441,7 +443,8 @@ export async function collectThought(brain, aiThoughts, { agent, task, context, 
     if (onThought) await onThought({ type: 'ai_unavailable', agent, model: brain.model, reason: brain.unavailableReason });
     return null;
   }
-  brain.available = true; noteAi(brain, agent, 'success');
+  brain.available = true;
+  if (JSON.stringify(brain.aiStats?.[agent] || null) === statsBefore) noteAi(brain, agent, 'success');
   const entry = {
     agent,
     model: result.model || brain.model,

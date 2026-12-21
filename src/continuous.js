@@ -10,8 +10,9 @@ import { preparePrBranch, finalizePullRequest, buildPrBody } from './pull-reques
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
 import { createAiBrain, collectThought, collectTriagerThoughts, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
-import { runScoutExtras, formatScoutExtras, PR_URL_PLACEHOLDER } from './scout-extras.js';
+import { runScoutExtras, formatScoutExtras } from './scout-extras.js';
 import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
+import { formatSimpleReport, formatLocation, wrapDetails } from './simple-report.js';
 
 const now = () => new Date().toISOString();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -43,42 +44,44 @@ function spoken(state, status) {
   const c = continuousCounts(state);
   if (status === 'passed') return `Marigold continuous mode finished passed. Solved ${c.solved} safe task${c.solved === 1 ? '' : 's'} one by one. Repository is clean. No human decision is needed.`;
   if (status === 'blocked') return `Marigold continuous mode solved ${c.solved} safe tasks. Extreme case: human approval required for risky ${state.blocked.map((t) => t.command).join(', ')}.`;
-  if (status === 'pr_ready') return `Marigold continuous mode solved ${c.solved} safe tasks and proposed ${(state.proposed || []).map((t) => t.command).join(', ')} in a pull request for maintainer review. No approval gate, no script invented.`;
+  if (status === 'pr_ready') return `Marigold continuous mode solved ${c.solved} safe tasks and proposed ${(state.proposed || []).map((t) => t.title || t.command).join(', ')} in a pull request for maintainer review. No approval gate, no script invented.`;
   if (status === 'fix_pending') return `Marigold continuous mode planned ${c.planned} safe correction${c.planned === 1 ? '' : 's'} in dry-run and edited nothing. Review, then run with apply-safe.`;
   if (status === 'stopped') return `Marigold continuous mode stopped from the dashboard after ${c.totalProcessed} tasks. Checkpoint saved; resume continues without repeating completed tasks.`;
   if (status === 'interrupted') return `Marigold continuous mode stopped after ${c.totalProcessed} tasks. Checkpoint saved. Resume continues from the next unfinished task.`;
   return 'Marigold continuous mode failed. Check the log and run again.';
 }
 
+function prText(state) {
+  return state.pullRequest?.prUrl || `not created yet (branch nightshift/${state.runId})`;
+}
+
 function markdown(state, status, summaryText) {
   const c = continuousCounts(state);
-  const lines = [
-    '# Marigold Continuous Report', '',
+  const finished = Boolean(state.finishedAt);
+  const fixed = [...state.completed.map((t) => ({ ...t, applied: true })),
+    ...state.planned.map((t) => ({ ...t, applied: false }))];
+  const details = [
     `Repository: ${state.repositoryPath}`,
-    `Status: ${status}`,
     `Mode: ${state.mode}`,
     `Run ID: ${state.runId}`,
     `Started: ${state.startedAt}`,
-    `Finished: ${state.finishedAt || now()}`,
+    finished ? `Finished: ${state.finishedAt}` : `Initial queue finished / PR report generated at: ${now()}`,
+    ...(finished ? [] : [`Watching until: ${state.endTime} (run is still watching for new changes; this is not the final finish)`]),
     `Solved: ${c.solved}`,
     `Planned (dry-run): ${c.planned}`,
     `Proposed in PR: ${c.proposed}`,
     `Blocked (extreme approval only): ${c.blocked}`,
     `Remaining in queue: ${c.remaining}`, '',
     '## Morning report',
-    `- Pull request: ${state.pullRequest?.prUrl || PR_URL_PLACEHOLDER}`,
-    `- Solved: ${state.completed.length ? state.completed.map((t) => `${t.from} -> ${t.to}`).join(', ') : 'none applied yet'}`,
+    `- Pull request: ${prText(state)}`,
+    `- Solved: ${state.completed.length ? state.completed.map((t) => `${t.from} -> ${t.to} at ${formatLocation(t)}`).join(', ') : 'none applied yet'}`,
     `- AI status: ${state.aiStatus?.ai_status || state.aiStatus?.status || 'waiting'} (model ${state.aiStatus?.model || 'unknown'}${state.aiStatus?.lastError ? `, last error: ${state.aiStatus.lastError}` : ''})`,
-    `- SonarQube open issues: ${state.scoutExtras?.counts?.sonarIssues ?? 0}; broken README links: ${state.scoutExtras?.counts?.brokenLinks ?? 0} (proposed in PR, no fix invented)`, '',
+    `- SonarQube open issues: ${state.scoutExtras?.counts?.sonarIssues ?? 0}; broken README links: ${state.scoutExtras?.counts?.brokenLinks ?? 0}; skipped-local links: ${state.scoutExtras?.counts?.linksSkippedLocal ?? 0}`, '',
     '## Solved one by one',
-    ...(state.completed.length ? state.completed.map((t, i) => `${i + 1}. ${t.from} -> ${t.to} (applied, verified)`) : ['- none']), '',
+    ...(state.completed.length ? state.completed.map((t, i) => `${i + 1}. ${t.from} -> ${t.to} at ${formatLocation(t)} (applied, verified)`) : ['- none']), '',
     '## Planned, not applied',
-    ...(state.planned.length ? state.planned.map((t) => `- ${t.from} -> ${t.to}`) : ['- none']), '',
-    '## Proposed in pull request (maintainer reviews before merging)',
-    ...((state.proposed || []).length ? state.proposed.map((t) => t.kind ? `- ${t.title}: ${t.detail}. ${t.suggestion}` : `- npm run ${t.command}: ${t.suggestion || t.reason}`) : ['- none']), '',
+    ...(state.planned.length ? state.planned.map((t) => `- ${t.from} -> ${t.to} at ${formatLocation(t)}`) : ['- none']), '',
     ...(state.scoutExtras ? [formatScoutExtras(state.scoutExtras)] : []),
-    '## Blocked, extreme human approval only',
-    ...(state.blocked.length ? state.blocked.map((t) => `- npm run ${t.command}: ${t.reason}`) : ['- none']), '',
     '## Spoken summary', summaryText, '',
     formatAiThoughts(state.aiThoughts || [], state.aiStatus),
     '## Safety',
@@ -87,8 +90,13 @@ function markdown(state, status, summaryText) {
     '- package.json was never edited and no script was invented.',
     '- Unknown commands are proposed in a pull request; no script is invented. Human approval is only for extreme risky commands.',
     state.createPr ? '- Safe fixes were committed on a nightshift branch for a pull request. Agents never push to main and never merge.' : '- No branch, commit, push, or pull request was made (dry-run/apply-safe local mode).', ''
-  ];
-  return lines.join('\n');
+  ].join('\n');
+  return [
+    '# Marigold Continuous Report', '',
+    formatSimpleReport({ fixed, decide: state.proposed || [], blocked: state.blocked,
+      aiStatus: state.aiStatus, prText: prText(state), status }),
+    wrapDetails('Details: AI thoughts, logs and safety', details)
+  ].join('\n');
 }
 
 class ContinuousRun {
@@ -259,14 +267,27 @@ class ContinuousRun {
   }
 
   /** Commit + push PR branch and create/update the PR by itself. */
-  async publishPr(force = false) {
+  async publishPr(force = false, opts = {}) {
     if (!this.state.createPr || !this.state.prContext?.ok) return this.state.pullRequest || null;
-    const c = continuousCounts(this.state);
-    const key = `${c.solved}/${c.proposed}/${c.blocked}/${c.planned}/${(this.state.aiThoughts || []).length}/${this.state.pullRequest?.prUrl || ''}`;
-    if (!force && key === this.state.lastPublishedKey && this.state.pullRequest) return this.state.pullRequest;
+    let c = continuousCounts(this.state);
     if (c.solved + c.proposed + c.blocked + c.planned === 0) return this.state.pullRequest || null;
     const status = c.blocked > 0 ? 'blocked' : c.proposed > 0 ? 'pr_ready' : c.planned > 0 ? 'fix_pending' : 'passed';
-    const report = markdown(this.state, status, spoken(this.state, status));
+    const keyBefore = `${c.solved}/${c.proposed}/${c.blocked}/${c.planned}/${this.state.pullRequest?.prUrl || ''}`;
+    if (!force && keyBefore === this.state.lastPublishedKey && this.state.pullRequest) return this.state.pullRequest;
+    // Reporter AI thought before the PR report is written, so the PR
+    // morning report carries a real Reporter thought (not success 0).
+    let summaryText = spoken(this.state, status);
+    if (!opts.skipReporter && this.brain.enabled !== false) {
+      const reporterThought = await this.think('reporter',
+        'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful about solved/proposed/blocked.',
+        { status, counts: c, completed: this.state.completed, proposed: this.state.proposed || [], blocked: this.state.blocked,
+          sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0, brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0 });
+      summaryText = validSpokenSummary(reporterThought?.summary) || summaryText;
+    }
+    this.state.aiStatus = this.aiStatus();
+    c = continuousCounts(this.state);
+    const previousPrUrl = this.state.pullRequest?.prUrl || null;
+    let report = markdown(this.state, status, summaryText);
     let reportFile = null;
     if (c.proposed > 0 || c.blocked > 0) {
       reportFile = 'nightshift-report.md';
@@ -274,19 +295,27 @@ class ContinuousRun {
     }
     const relReadme = path.relative(this.state.prContext.root, safeJoinInside(this.state.repositoryPath, 'README.md'));
     const tasks = [...(this.state.proposed || []), ...this.state.blocked];
-    const pullRequest = await finalizePullRequest(this.state.prContext, {
+    const fixed = [...this.state.completed.map((t) => ({ ...t, applied: true })), ...this.state.planned.map((t) => ({ ...t, applied: false }))];
+    const doFinalize = (bodyReport) => finalizePullRequest(this.state.prContext, {
       runId: this.state.runId, ghCommand: this.options.ghCommand,
       title: `Night Shift: README maintenance (${status})`,
-      body: buildPrBody({ runId: this.state.runId, status, summary: { plannedChanges: c.planned, appliedChanges: c.solved }, markdown: report, tasks }),
+      body: buildPrBody({ runId: this.state.runId, status, summary: { plannedChanges: c.planned, appliedChanges: c.solved },
+        markdown: bodyReport, tasks, fixed, aiStatus: this.state.aiStatus, prText: prText(this.state) }),
       files: [...new Set([relReadme, reportFile].filter(Boolean))]
     });
+    let pullRequest = await doFinalize(report);
     this.state.pullRequest = pullRequest;
-    this.state.lastPublishedKey = key;
-    if (reportFile && pullRequest.prUrl) {
-      // Morning report on disk now carries the real PR link; the next
-      // publish (key includes prUrl) carries it into the PR too.
-      try { await fs.writeFile(safeJoinInside(this.state.prContext.root, reportFile), report.replaceAll(PR_URL_PLACEHOLDER, pullRequest.prUrl), 'utf8'); } catch { /* best-effort */ }
+    if (pullRequest.prUrl && pullRequest.prUrl !== previousPrUrl) {
+      // PR URL now known: regenerate report + PR body with the real link
+      // (never a placeholder) and update the same PR with a second commit.
+      report = markdown(this.state, status, summaryText);
+      await this.ensurePrBranch();
+      if (reportFile) await fs.writeFile(safeJoinInside(this.state.prContext.root, reportFile), report, 'utf8');
+      const updated = await doFinalize(report);
+      if (updated.prUrl || updated.status === 'pr_updated') pullRequest = { ...updated, prUrl: updated.prUrl || pullRequest.prUrl };
+      this.state.pullRequest = pullRequest;
     }
+    this.state.lastPublishedKey = keyBefore;
     this.state.marigoldDirty = false;
     await this.emit('pull_request', { agent: 'reporter', status: pullRequest.status,
       summary: pullRequest.status === 'pr_updated' ? `Pull request updated: ${pullRequest.prUrl || pullRequest.branch}`
@@ -344,7 +373,7 @@ class ContinuousRun {
         summary: extras.sonar.status === 'completed' ? `SonarQube Scout found ${extras.counts.sonarIssues} open issue(s); proposed in PR, no fix invented.` : `SonarQube Scout unavailable: ${extras.sonar.reason}` });
     }
     await this.emit('link_check', { agent: 'scout', status: extras.links.status,
-      summary: `README link check: ${extras.counts.linksChecked} checked, ${extras.counts.brokenLinks} broken (404/410), ${extras.links.unknown?.length || 0} unknown. Broken links proposed in PR.` });
+      summary: `README link check: ${extras.counts.linksChecked} public checked, ${extras.counts.brokenLinks} broken (404/410), ${extras.links.unknown?.length || 0} unknown, ${extras.counts.linksSkippedLocal || 0} skipped-local. Broken links proposed in PR.` });
     const seen = new Set(this.state.findingsKeys);
     const fresh = extras.findings.filter((f) => !seen.has(`${f.kind}:${f.detail}`));
     for (const f of fresh) {
@@ -352,9 +381,9 @@ class ContinuousRun {
       (this.state.proposed ||= []).push({ ...f, command: f.title, finishedAt: now() });
     }
     if (fresh.length) {
-      await this.think('scout', `New SonarQube/broken-link findings (${fresh.length}) are propose_in_pr only. Explain them for Triager/Reporter; never invent a fix.`,
+      await this.think('scout', `New SonarQube/broken-link/project findings (${fresh.length}) are propose_in_pr only. Explain them simply with file:line for Triager/Reporter; never invent a fix, version, or secret.`,
         { findings: fresh });
-      await this.emit('task_proposed', { agent: 'reporter', status: 'pr_ready', summary: `${fresh.length} SonarQube/link finding(s) proposed in PR for maintainer review.`, decision: 'accepted', fromAgent: 'scout', toAgent: 'reporter' });
+      await this.emit('task_proposed', { agent: 'reporter', status: 'pr_ready', summary: `${fresh.length} SonarQube/link/project finding(s) proposed in PR for maintainer review.`, decision: 'accepted', fromAgent: 'scout', toAgent: 'reporter' });
     }
     return extras;
   }
@@ -400,7 +429,7 @@ class ContinuousRun {
           await this.think('verifier', `Review the PR-proposal decision for 'npm run ${task.command}'. No script may be invented.`,
             { task: { command: task.command, decision: task.decision } });
           this.state.queue.shift();
-          (this.state.proposed ||= []).push({ command: task.command, decision: task.decision, reason: task.reason, suggestion: task.suggestion, finishedAt: now() });
+          (this.state.proposed ||= []).push({ command: task.command, decision: task.decision, reason: task.reason, suggestion: task.suggestion, file: task.file || 'README.md', line: task.line ?? null, lines: task.lines || [], finishedAt: now() });
           this.state.processedKeys.push(this.processedKey(task));
           this.state.currentTask = null;
           this.tasksThisSession++;
@@ -409,7 +438,7 @@ class ContinuousRun {
           await this.think('verifier', `Review the extreme-approval block for risky 'npm run ${task.command}'. It must never be auto-fixed or run.`,
             { task: { command: task.command, decision: task.decision } });
           this.state.queue.shift();
-          this.state.blocked.push({ command: task.command, decision: task.decision, reason: task.reason, finishedAt: now() });
+          this.state.blocked.push({ command: task.command, decision: task.decision, reason: task.reason, file: task.file || 'README.md', line: task.line ?? null, lines: task.lines || [], finishedAt: now() });
           this.state.processedKeys.push(this.processedKey(task));
           this.state.currentTask = null;
           this.tasksThisSession++;
@@ -425,13 +454,13 @@ class ContinuousRun {
           this.state.currentTask = null;
           this.tasksThisSession++;
           if (fix.status === 'applied') {
-            this.state.completed.push({ command: task.command, from: fix.change.from, to: fix.change.to, applied: true, verifierStatus: verifier.status, finishedAt: now() });
+            this.state.completed.push({ command: task.command, from: fix.change.from, to: fix.change.to, applied: true, file: fix.change.file || 'README.md', line: fix.change.line ?? task.line ?? null, lines: fix.change.lines || task.lines || [], verifierStatus: verifier.status, finishedAt: now() });
             await this.emit('task_completed', { agent: 'fixer', status: 'completed', command: task.command, task, durationMs: Date.now() - started, summary: `Solved ${fix.change.from} -> ${fix.change.to}. Verifier: ${verifier.status}.`, decision: 'accepted', fromAgent: 'fixer', toAgent: 'verifier' });
           } else if (fix.status === 'planned') {
-            this.state.planned.push({ command: task.command, from: fix.change.from, to: fix.change.to, applied: false, verifierStatus: verifier.status, finishedAt: now() });
+            this.state.planned.push({ command: task.command, from: fix.change.from, to: fix.change.to, applied: false, file: fix.change.file || 'README.md', line: fix.change.line ?? task.line ?? null, lines: fix.change.lines || task.lines || [], verifierStatus: verifier.status, finishedAt: now() });
             await this.emit('task_completed', { agent: 'fixer', status: 'planned', command: task.command, task, durationMs: Date.now() - started, summary: `Planned ${fix.change.from} -> ${fix.change.to} (dry-run, nothing edited). Verifier: ${verifier.status}.`, decision: 'accepted', fromAgent: 'fixer', toAgent: 'verifier' });
           } else {
-            this.state.blocked.push({ command: task.command, decision: task.decision, reason: fix.reason, finishedAt: now() });
+            this.state.blocked.push({ command: task.command, decision: task.decision, reason: fix.reason, file: task.file || 'README.md', line: task.line ?? null, lines: task.lines || [], finishedAt: now() });
             await this.emit('task_blocked', { agent: 'fixer', status: 'blocked', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} blocked: ${fix.reason}`, decision: 'rejected', fromAgent: 'fixer', toAgent: 'human' });
           }
         }
@@ -585,14 +614,15 @@ class ContinuousRun {
         'Write the morning summary from all previous agent thoughts. summary = spoken summary, at most 45 words, truthful about solved/proposed/blocked.',
         { status, counts: c, completed: this.state.completed, proposed: this.state.proposed || [], blocked: this.state.blocked, sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0, brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0 });
       const spokenSummary = validSpokenSummary(reporterThought?.summary) || spoken(this.state, status);
-      let report = markdown(this.state, status, spokenSummary);
+      this.state.aiStatus = this.aiStatus();
       let pullRequest = this.state.pullRequest || null;
       if (this.state.createPr && !['interrupted', 'stopped'].includes(status) && this.state.prContext?.ok) {
         await this.ensurePrBranch();
-        pullRequest = await this.publishPr(true) || pullRequest;
-        report = report.replaceAll(PR_URL_PLACEHOLDER, pullRequest?.prUrl || 'not created in this run');
-        if (pullRequest) report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : ''}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
+        pullRequest = await this.publishPr(true, { skipReporter: true }) || pullRequest;
       }
+      // Report generated after PR publish, so the PR link is real, never a placeholder.
+      let report = markdown(this.state, status, spokenSummary);
+      if (pullRequest) report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : `- PR: not created yet (branch ${pullRequest.branch})\n`}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
       await fs.mkdir(this.runDir, { recursive: true });
       await fs.writeFile(safeJoinInside(this.runDir, 'report.md'), report, 'utf8');
       const finalResult = {
@@ -611,6 +641,7 @@ class ContinuousRun {
           plannedChanges: c.planned, appliedChanges: c.solved,
           sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0,
           brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0,
+          projectIssues: this.state.scoutExtras?.counts?.projectIssues || 0,
           linksChecked: this.state.scoutExtras?.counts?.linksChecked || 0
         },
         timeline: ['scout', 'triager', 'fixer', 'verifier', 'reporter'].map((agent) => ({

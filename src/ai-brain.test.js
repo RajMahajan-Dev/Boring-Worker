@@ -317,3 +317,29 @@ test('parseAiJson: markdown, prose, array and trailing commas', () => {
   assert.deepStrictEqual(parseAiJson('Answer: {"thought":"x","decision":"propose_in_pr"} done'),
     { thought: 'x', decision: 'propose_in_pr' });
 });
+
+test('continuous AI counts match thoughts exactly, reporter thought present, simple report file:line', async () => {
+  const dir = await tempRepo('Run npm run tests and npm run reports and npm run dashboards.', { test: 'x', report: 'x', dashboard: 'x' });
+  try {
+    const brain = stubBrain({ triager: { tasks: [
+      { command: 'tests', decision: 'safe_auto_fix' },
+      { command: 'reports', decision: 'safe_auto_fix' },
+      { command: 'dashboards', decision: 'safe_auto_fix' }
+    ] } });
+    brain.required = true;
+    const result = await runContinuous({ repositoryPath: dir, applySafe: true, durationMs: 0, quiet: true,
+      runsDir: path.join(dir, '_runs'), logsDir: path.join(dir, '_logs'), aiBrain: brain, sync: false, env: {} });
+    assert.strictEqual(result.status, 'passed');
+    assert.strictEqual(result.counts.solved, 3);
+    for (const agent of ['scout', 'triager', 'fixer', 'verifier', 'reporter']) {
+      const thoughts = result.aiThoughts.filter((t) => t.agent === agent).length;
+      assert.strictEqual(result.aiStatus.perAgent[agent].success, thoughts, `${agent} count`);
+      assert.ok(thoughts >= 1, `${agent} thought present`);
+    }
+    assert.ok(result.markdown.includes('### What was fixed'));
+    assert.ok(result.markdown.includes('README.md:1'));
+    assert.ok(result.markdown.includes('<details>'));
+    assert.ok(!result.markdown.includes('{{PR_URL}}'));
+    assert.ok(result.markdown.includes('Finished:'));
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});

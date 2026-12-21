@@ -22,27 +22,22 @@ test('extractLinks: unique http(s), punctuation stripped, capped', () => {
   assert.strictEqual(extractLinks(Array.from({ length: 30 }, (_, i) => `https://e.example/${i}`).join(' ')).length, 20);
 });
 
-test('checkBrokenLinks: 404 broken, 200 ok, 403 unknown, network unknown (localhost stub)', async () => {
-  const server = http.createServer((req, res) => {
-    if (req.url === '/gone') { res.writeHead(404); res.end(); }
-    else if (req.url === '/wall') { res.writeHead(403); res.end(); }
-    else { res.writeHead(200); res.end('ok'); }
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const dir = await tempRepo(`Links: ${base}/ok ${base}/gone ${base}/wall`);
+test('checkBrokenLinks: 404 broken, 200 ok, 403 unknown, network unknown; localhost skipped-local', async () => {
+  const dir = await tempRepo('Links: https://example.com/ok https://example.com/gone https://example.com/wall http://127.0.0.1:4173 https://localhost:3000/x http://192.168.1.5/admin https://myhost.local/page');
   try {
-    const result = await checkBrokenLinks(dir, { timeoutMs: 2000 });
+    const fetchFn = async (url) => ({ ok: !url.includes('gone'), status: url.includes('gone') ? 404 : url.includes('wall') ? 403 : 200 });
+    const result = await checkBrokenLinks(dir, { fetchFn });
     assert.strictEqual(result.checked, 3);
-    assert.deepStrictEqual(result.broken.map((l) => l.url), [`${base}/gone`]);
-    assert.deepStrictEqual(result.unknown.map((l) => l.url), [`${base}/wall`]);
+    assert.deepStrictEqual(result.broken.map((l) => l.url), ['https://example.com/gone']);
+    assert.strictEqual(result.broken[0].line, 1);
+    assert.deepStrictEqual(result.unknown.map((l) => l.url), ['https://example.com/wall']);
+    assert.strictEqual(result.skippedLocal.length, 4);
+    assert.ok(result.skippedLocal.every((l) => l.state === 'skipped-local'));
     const net = await checkBrokenLinks(dir, { fetchFn: async () => { throw new Error('down'); } });
     assert.strictEqual(net.broken.length, 0);
     assert.strictEqual(net.unknown.length, 3);
-  } finally {
-    server.close();
-    await fs.rm(dir, { recursive: true, force: true });
-  }
+    assert.strictEqual(net.skippedLocal.length, 4);
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
 test('fetchSonarIssues: no token skips, token parses issues, API error unavailable', async () => {
@@ -98,7 +93,10 @@ test('pipeline morning report: sonar + broken link sections, counts, spoken summ
     assert.strictEqual(result.summary.brokenLinks, 1);
     assert.strictEqual(result.summary.proposeInPr, 2);
     assert.ok(result.markdown.includes('## Morning report'));
-    assert.ok(result.markdown.includes('Pull request: not created in this run'));
+    assert.ok(result.markdown.includes('Pull request: not created yet'));
+    assert.ok(!result.markdown.includes('{{PR_URL}}'));
+    assert.ok(result.markdown.includes('### What maintainer must decide'));
+    assert.ok(result.markdown.includes('README.md:1'));
     assert.ok(result.markdown.includes('## SonarQube findings'));
     assert.ok(result.markdown.includes('Unused variable'));
     assert.ok(result.markdown.includes('## README link check'));

@@ -22,6 +22,8 @@ async function gitRepo(readme, scripts) {
   await git(['config', 'user.name', 'Night Shift Test'], dir);
   await fs.writeFile(path.join(dir, 'README.md'), readme);
   await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ scripts }));
+  await fs.writeFile(path.join(dir, 'LICENSE'), 'MIT');
+  await fs.writeFile(path.join(dir, '.gitignore'), '.env\nnode_modules/\nlogs/\n');
   await git(['add', '.'], dir);
   await git(['commit', '-m', 'init'], dir);
   await git(['remote', 'add', 'origin', remote], dir);
@@ -105,5 +107,48 @@ test('extreme risky command is the only human gate', async () => {
   assert.strictEqual(result.summary.extremeHumanApproval, 1);
   assert.strictEqual(result.summary.proposeInPr, 1);
   assert.ok(result.spokenSummary.includes('Extreme case'));
+  await fs.rm(t.base, { recursive: true, force: true });
+});
+
+test('continuous PR report while watching: reporter thought, watching label, real PR URL, simple file:line', async () => {
+  const t = await gitRepo('Use npm run tests and npm run demo.', { test: 'node --test' });
+  const brain = {
+    enabled: true, available: true, model: 'stub-model', host: 'stub://ollama', required: true,
+    async ensure() { return true; },
+    async think({ agent }) {
+      return { ok: true, agent, model: 'stub-model', thought: `${agent} thought`, decision: 'accepted', confidence: 0.9,
+        summary: agent === 'reporter' ? 'Marigold fixed tests and proposed demo for maintainer review.' : null,
+        tasks: agent === 'triager' ? [{ command: 'tests', decision: 'safe_auto_fix', targetScript: 'test', reason: 'typo', thought: 'tests is typo of test' },
+          { command: 'demo', decision: 'propose_in_pr', targetScript: null, reason: 'unknown', thought: 'demo unknown' }] : [] };
+    }
+  };
+  const promise = runContinuous({
+    repositoryPath: t.dir, createPr: true, ghCommand: t.gh, durationMs: 4000, quiet: true, aiBrain: brain, sync: false, env: {},
+    runsDir: path.join(t.base, 'runs'), logsDir: path.join(t.base, 'logs')
+  });
+  // While watching, the PR report file must say watching, not Finished.
+  let watchingReport = '';
+  for (let i = 0; i < 40 && !watchingReport.includes('Watching until:'); i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const branches = await git(['branch', '--list', 'nightshift/*'], t.dir).catch(() => '');
+    const branch = branches.replace('*', '').trim().split('\n')[0]?.trim();
+    if (branch) watchingReport = await git(['show', `${branch}:nightshift-report.md`], t.dir).catch(() => '');
+  }
+  assert.ok(watchingReport.includes('Watching until:'), 'initial PR report labels watching');
+  assert.ok(watchingReport.includes('Initial queue finished'));
+  assert.ok(!watchingReport.includes('{{PR_URL}}'));
+  assert.ok(watchingReport.includes('reporter'), 'reporter thought in initial PR report');
+  const result = await promise;
+  assert.strictEqual(result.status, 'pr_ready');
+  assert.ok(result.pullRequest.prUrl.includes('/pull/1'));
+  assert.ok(result.markdown.includes(result.pullRequest.prUrl));
+  assert.ok(!result.markdown.includes('{{PR_URL}}'));
+  assert.ok(result.markdown.includes('### What was fixed'));
+  assert.ok(result.markdown.includes('README.md:1'));
+  assert.ok(result.aiThoughts.some((x) => x.agent === 'reporter'));
+  const body = await fs.readFile(result.pullRequest.bodyPath, 'utf8');
+  assert.ok(body.includes('### What maintainer must decide'));
+  assert.ok(!body.includes('{{PR_URL}}'));
+  assert.ok(!body.includes('npm run Broken'));
   await fs.rm(t.base, { recursive: true, force: true });
 });

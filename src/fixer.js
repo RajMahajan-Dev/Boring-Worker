@@ -23,8 +23,9 @@ function findReplacement(missingCmd, scriptKeys) {
 }
 
 
-function createChange(taskId, file, from, to, applied = false) {
-  return { taskId, file, from, to, applied };
+function createChange(taskId, file, from, to, applied = false, content = null) {
+  const lines = content ? content.split(/\r?\n/).map((l, i) => l.includes(from) ? i + 1 : null).filter(Boolean) : [];
+  return { taskId, file, from, to, applied, line: lines[0] ?? null, lines };
 }
 
 export async function fixRepository(repositoryPath, apply = false, options = {}) {
@@ -159,7 +160,7 @@ export async function fixRepository(repositoryPath, apply = false, options = {})
         continue;
       }
       
-      const change = createChange(task.id, 'README.md', fromPattern, toPattern);
+      const change = createChange(task.id, 'README.md', fromPattern, toPattern, false, newReadmeContent);
       changes.push(change);
       planned++;
       
@@ -245,7 +246,7 @@ export async function fixSingleTask(repositoryPath, task, scriptKeys, apply = fa
   const from = `npm run ${task.command}`;
   const to = `npm run ${replacement}`;
   if (!content.includes(from)) return { status: 'skipped', change: null, reason: `Pattern '${from}' not found in README.md.` };
-  const change = createChange(task.id, 'README.md', from, to, Boolean(apply));
+  const change = createChange(task.id, 'README.md', from, to, Boolean(apply), content);
   if (apply) await fs.writeFile(readmePath, content.replaceAll(from, to), 'utf8');
   return { status: apply ? 'applied' : 'planned', change, replacement, reason: null };
 }

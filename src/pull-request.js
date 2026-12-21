@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 import { resolveGitExecutable, resolveGhExecutable, fixedPathEnv } from './executables.js';
+import { formatSimpleReport, wrapDetails } from './simple-report.js';
 
 /**
  * Pull-request mode. Agents never push to main and never merge.
@@ -72,35 +73,25 @@ export async function preparePrBranch(repositoryPath, runId) {
   return { ok: true, root, branch, originalBranch, reused: exists.ok };
 }
 
-export function buildPrBody({ runId, status, summary = {}, markdown = '', tasks = [] }) {
+export function buildPrBody({ runId, status, summary = {}, markdown = '', tasks = [], fixed = [], aiStatus = null, prText = null }) {
   const proposed = tasks.filter((t) => t.decision === 'propose_in_pr');
   const extreme = tasks.filter((t) => t.decision === 'extreme_human_approval');
+  const fixedItems = fixed.length ? fixed : [];
   const lines = [
     '## Night Shift proposal',
     '',
     `Run: \`${runId}\` · Status: \`${status}\``,
     '',
     'Agents never push to main. This PR is the review gate: maintainer, please check before merging.',
-    ''
-  ];
-  if (proposed.length) {
-    lines.push('### Proposed for maintainer (no script invented)', '');
-    for (const t of proposed) lines.push(`- \`npm run ${t.command}\` is in the README but missing from package.json. ${t.suggestion || 'Add the real script, point README to an existing script, or remove the line before merging.'}`);
-    lines.push('');
-  }
-  if (extreme.length) {
-    lines.push('### Extreme case — human approval required', '');
-    for (const t of extreme) lines.push(`- \`npm run ${t.command}\` is risky/destructive. Nothing was auto-fixed or run. A human must approve any change.`);
-    lines.push('');
-  }
-  lines.push(
+    '',
+    formatSimpleReport({
+      fixed: fixedItems, decide: proposed, blocked: extreme, aiStatus,
+      prText: prText || `not created yet (branch nightshift/${runId})`
+    }),
     `Safe fixes planned: ${summary.plannedChanges ?? summary.planned ?? 0} · applied on this branch: ${summary.appliedChanges ?? summary.solved ?? 0}`,
     '',
-    '### Report',
-    '',
-    markdown || '_No report body._',
-    ''
-  );
+    wrapDetails('Details: full report, AI thoughts and logs', markdown || '_No report body._')
+  ];
   return lines.join('\n');
 }
 

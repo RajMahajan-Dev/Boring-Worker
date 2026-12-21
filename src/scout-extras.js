@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
+import { runProjectChecks } from './project-checks.js';
 
 /**
  * Scout extras: SonarQube open issues + README broken-link check.
@@ -10,6 +11,27 @@ import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 
 export const DEFAULT_SONAR_PROJECT_KEY = 'RajMahajan-Dev_Boring-Worker';
 export const PR_URL_PLACEHOLDER = '{{PR_URL}}';
+
+/** Local/private URLs are never broken-link findings: a dashboard URL in
+ * the README (127.0.0.1:4173) 404s when the server is off, that is normal. */
+export function isLocalUrl(url) {
+  let host;
+  try { host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch { return false; }
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host === '::1' || host === '0.0.0.0') return true;
+  if (/^(127|10)\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
+  const m = host.match(/^172\.(\d+)\./);
+  if (m && Number(m[1]) >= 16 && Number(m[1]) <= 31) return true;
+  if (/^(fc|fd|fe8|fe9|fea|feb)/.test(host) && host.includes(':')) return true;
+  return false;
+}
+
+export function linkLineLocations(content) {
+  const locations = {};
+  String(content || '').split(/\r?\n/).forEach((line, i) => {
+    for (const url of extractLinks(line, 50)) (locations[url] ||= []).push(i + 1);
+  });
+  return locations;
+}
 
 function withTimeout(fetchFn, url, init, timeoutMs) {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -45,30 +67,35 @@ export async function checkBrokenLinks(repositoryPath, options = {}) {
   const timeoutMs = options.timeoutMs ?? 5000;
   const maxLinks = options.maxLinks ?? 20;
   const root = resolveRepositoryPath(repositoryPath);
-  if (!root) return { status: 'unavailable', reason: 'Invalid repositoryPath.', checked: 0, links: [], broken: [], unknown: [] };
+  if (!root) return { status: 'unavailable', reason: 'Invalid repositoryPath.', checked: 0, links: [], broken: [], unknown: [], skippedLocal: [] };
   let readme = '';
   try { readme = await fs.readFile(safeJoinInside(root, 'README.md'), 'utf8'); }
-  catch { return { status: 'unavailable', reason: 'Missing README.md.', checked: 0, links: [], broken: [], unknown: [] }; }
+  catch { return { status: 'unavailable', reason: 'Missing README.md.', checked: 0, links: [], broken: [], unknown: [], skippedLocal: [] }; }
   const urls = extractLinks(readme, maxLinks);
+  const lineMap = linkLineLocations(readme);
   const links = await Promise.all(urls.map(async (url) => {
+    const lines = lineMap[url] || [];
+    if (isLocalUrl(url)) return { url, status: null, state: 'skipped-local', file: 'README.md', line: lines[0] ?? null, lines, reason: 'local/private URL, not checked' };
     let entry = { url, status: null, state: 'unknown' };
     try {
       let res = await withTimeout(fetchFn, url, { method: 'HEAD', redirect: 'follow' }, timeoutMs);
       if (res.status === 405 || res.status === 501) {
         res = await withTimeout(fetchFn, url, { method: 'GET', redirect: 'follow' }, timeoutMs);
       }
-      entry = { url, status: res.status, state: (res.status === 404 || res.status === 410) ? 'broken' : res.status < 400 ? 'ok' : 'unknown' };
+      entry = { url, file: 'README.md', line: lines[0] ?? null, lines, status: res.status, state: (res.status === 404 || res.status === 410) ? 'broken' : res.status < 400 ? 'ok' : 'unknown' };
     } catch (err) {
-      entry = { url, status: null, state: 'unknown', error: err?.name === 'AbortError' ? 'timeout' : 'network error' };
+      entry = { url, file: 'README.md', line: lines[0] ?? null, lines, status: null, state: 'unknown', error: err?.name === 'AbortError' ? 'timeout' : 'network error' };
     }
     return entry;
   }));
+  const skippedLocal = links.filter((l) => l.state === 'skipped-local');
   return {
     status: 'completed',
-    checked: links.length,
+    checked: links.length - skippedLocal.length,
     links,
     broken: links.filter((l) => l.state === 'broken'),
-    unknown: links.filter((l) => l.state === 'unknown')
+    unknown: links.filter((l) => l.state === 'unknown'),
+    skippedLocal
   };
 }
 
@@ -120,14 +147,18 @@ export function extrasFindings(extras) {
       kind: 'sonar', decision: 'propose_in_pr',
       title: `SonarQube ${issue.severity} ${issue.rule}`,
       detail: `${issue.message}${issue.line ? ` (${issue.component}:${issue.line})` : ` (${issue.component})`}`,
+      file: issue.component, line: issue.line ?? null, lines: issue.line ? [issue.line] : [],
+      location: issue.line ? `${issue.component}:${issue.line}` : `${issue.component} (line not found)`,
       suggestion: 'Maintainer: review this SonarQube issue and fix it in code, or mark it accepted in SonarQube. Marigold does not invent code fixes.'
     });
   }
+  for (const f of extras?.project?.findings || []) findings.push(f);
   for (const link of extras?.links?.broken || []) {
     findings.push({
       kind: 'broken_link', decision: 'propose_in_pr',
       title: `Broken README link (HTTP ${link.status})`,
       detail: link.url,
+      file: 'README.md', line: link.line ?? null, lines: link.lines || [],
       suggestion: 'Maintainer: update or remove this README link. Marigold does not guess the replacement URL.'
     });
   }
@@ -143,21 +174,23 @@ export async function runScoutExtras(repositoryPath, options = {}) {
   const env = options.env || process.env;
   if (options.scoutExtras === false || env.MARIGOLD_SCOUT_EXTRAS === 'off') {
     return { status: 'disabled', sonar: { status: 'skipped', reason: 'Scout extras disabled.', issues: [] },
-      links: { status: 'skipped', checked: 0, links: [], broken: [], unknown: [] }, findings: [], counts: { sonarIssues: 0, brokenLinks: 0, linksChecked: 0 } };
+      links: { status: 'skipped', checked: 0, links: [], broken: [], unknown: [], skippedLocal: [] }, project: { status: 'skipped', findings: [] }, findings: [], counts: { sonarIssues: 0, brokenLinks: 0, linksChecked: 0, linksSkippedLocal: 0, projectIssues: 0 } };
   }
   if (options.scoutExtras && typeof options.scoutExtras === 'object') {
     const extras = options.scoutExtras;
     extras.findings ||= extrasFindings(extras);
-    extras.counts ||= { sonarIssues: extras.sonar?.issues?.length || 0, brokenLinks: extras.links?.broken?.length || 0, linksChecked: extras.links?.checked || 0 };
+    extras.counts ||= { sonarIssues: extras.sonar?.issues?.length || 0, brokenLinks: extras.links?.broken?.length || 0, linksChecked: extras.links?.checked || 0, linksSkippedLocal: extras.links?.skippedLocal?.length || 0, projectIssues: extras.project?.findings?.length || 0 };
     return extras;
   }
-  const [sonar, links] = await Promise.all([
+  const [sonar, links, project] = await Promise.all([
     fetchSonarIssues(options).catch((err) => ({ status: 'unavailable', reason: err.message, issues: [] })),
-    checkBrokenLinks(repositoryPath, options).catch((err) => ({ status: 'unavailable', reason: err.message, checked: 0, links: [], broken: [], unknown: [] }))
+    checkBrokenLinks(repositoryPath, options).catch((err) => ({ status: 'unavailable', reason: err.message, checked: 0, links: [], broken: [], unknown: [], skippedLocal: [] })),
+    (options.projectChecks === false ? Promise.resolve({ status: 'skipped', findings: [] }) : runProjectChecks(repositoryPath, options))
+      .catch((err) => ({ status: 'unavailable', reason: err.message, findings: [] }))
   ]);
-  const extras = { status: 'completed', sonar, links };
+  const extras = { status: 'completed', sonar, links, project };
   extras.findings = extrasFindings(extras);
-  extras.counts = { sonarIssues: sonar.issues.length, brokenLinks: links.broken.length, linksChecked: links.checked };
+  extras.counts = { sonarIssues: sonar.issues.length, brokenLinks: links.broken.length, linksChecked: links.checked, linksSkippedLocal: links.skippedLocal?.length || 0, projectIssues: project.findings.length };
   return extras;
 }
 
@@ -173,9 +206,16 @@ export function formatScoutExtras(extras) {
   lines.push('', '## README link check');
   if (extras.links?.status === 'skipped') lines.push('- Skipped.');
   else {
-    lines.push(`- Checked ${extras.links?.checked || 0} link(s); broken: ${extras.links?.broken?.length || 0}; unknown (network/bot wall, not counted broken): ${extras.links?.unknown?.length || 0}.`);
-    for (const l of extras.links?.broken || []) lines.push(`- Broken (HTTP ${l.status}): ${l.url} — proposed in PR for maintainer to update or remove.`);
+    lines.push(`- Checked ${extras.links?.checked || 0} public link(s); broken: ${extras.links?.broken?.length || 0}; unknown (network/bot wall, not counted broken): ${extras.links?.unknown?.length || 0}; skipped-local (localhost/private, not checked): ${extras.links?.skippedLocal?.length || 0}.`);
+    for (const l of extras.links?.broken || []) lines.push(`- Broken (HTTP ${l.status}) at README.md:${l.line ?? 'line not found'}: ${l.url} — update or remove this link.`);
+    for (const l of extras.links?.skippedLocal || []) lines.push(`- Skipped-local at README.md:${l.line ?? 'line not found'}: ${l.url} (local/private URL, not a broken link).`);
   }
+  lines.push('', '## Project checks (dependencies, env, repo files)');
+  if (extras.project?.status === 'skipped') lines.push('- Skipped.');
+  else if (extras.project?.status === 'unavailable') lines.push(`- Unavailable: ${extras.project.reason}`);
+  else if (extras.project?.findings?.length) {
+    for (const f of extras.project.findings) lines.push(`- **${f.title}** at ${f.location} (severity: ${f.severity}): ${f.detail} What to change: ${f.suggestion}`);
+  } else lines.push('- No project issues found (dependencies, requirements, env, repo files).');
   lines.push('');
   return lines.join('\n');
 }
