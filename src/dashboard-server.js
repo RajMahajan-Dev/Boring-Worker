@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
-import { statSync, openSync, readdirSync } from 'node:fs';
+import { statSync, openSync, closeSync, readdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { runPipeline } from './pipeline.js';
@@ -11,6 +11,7 @@ import { getCloudDb, queueCloudEvent } from './cloud-db.js';
 import { buildActivitySeries } from './chart-series.js';
 import { addRepository, listRepositories, parseGitHubRepo } from './repo-link.js';
 import { buildReportBundle, enrichRun } from './report-bundle.js';
+import { hiddenSpawnOptions } from './executables.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -405,8 +406,14 @@ app.get('/api/control/status', async (req, res) => {
  * other actions write logs/control.json, which the continuous loop polls
  * every 500ms. Allowlisted actions only; no shell, no arbitrary paths.
  */
+let startInProgress = false; // synchronous lock: double-click/parallel POSTs must never spawn two runs
 app.post('/api/control', async (req, res) => {
   const action = req.body?.action;
+  if (action === 'start') {
+    if (startInProgress) return res.status(409).json({ error: 'Start already in progress.' });
+    startInProgress = true;
+    res.on('finish', () => { startInProgress = false; });
+  }
   if (!CONTROL_ACTIONS.includes(action)) {
     return res.status(400).json({ error: `Invalid action. Allowed: ${CONTROL_ACTIONS.join(', ')}` });
   }
@@ -423,8 +430,16 @@ app.post('/api/control', async (req, res) => {
     await fs.mkdir(LOGS_DIR, { recursive: true });
     const logFd = openSync(safeJoinInside(LOGS_DIR, 'continuous-dashboard.log'), 'a');
     const args = ['src/omega-cli.js', 'continuous', repositoryPath, '--hours', String(hours), '--ai', 'ollama', ...(createPr ? ['--create-pr'] : ['--apply-safe'])];
-    const child = spawn(process.execPath, args, { cwd: PROJECT_ROOT, detached: true, stdio: ['ignore', logFd, logFd] });
+    // windowsHide: detached console child must not open a terminal window
+    // on Windows; its output goes to the log file only.
+    const child = spawn(process.execPath, args, hiddenSpawnOptions({ cwd: PROJECT_ROOT, detached: true, stdio: ['ignore', logFd, logFd] }));
     child.unref();
+    closeSync(logFd); // child holds its own copy; parent must not leak the fd
+    child.on('error', () => {}); // crash is reported via state/log, never auto-restarted
+    child.on('exit', async () => {
+      const pidInfo = await readJsonSafe(PID_FILE());
+      if (pidInfo?.pid === child.pid) await fs.rm(PID_FILE(), { force: true }).catch(() => {});
+    });
     await fs.writeFile(PID_FILE(), JSON.stringify({ pid: child.pid, startedAt: new Date().toISOString(), hours, createPr, repositoryPath }, null, 2));
     return res.json({ ok: true, action, pid: child.pid, hours, createPr, message: `Continuous Mode started for ${hours}h${createPr ? ' in PR mode' : ''}.` });
   }

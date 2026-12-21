@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { safeJoinInside } from './safe-path.js';
-import { resolveGitExecutable, fixedPathEnv } from './executables.js';
+import { resolveGitExecutable, fixedPathEnv, hiddenSpawnOptions } from './executables.js';
 
 /**
  * Add a GitHub repository by link. Strict validation: github.com only,
@@ -46,7 +46,7 @@ function defaultRunner(args, cwd) {
     const git = resolveGitExecutable();
     if (!git) return resolve({ ok: false, code: 'spawn_error', stdout: '', stderr: 'git executable not found in fixed install locations; PATH lookup is not used.' });
     try {
-      const child = execFile(git, args, { cwd, timeout: 180000, env: fixedPathEnv() }, (error, stdout, stderr) => {
+      const child = execFile(git, args, hiddenSpawnOptions({ cwd, timeout: 180000, env: fixedPathEnv() }), (error, stdout, stderr) => {
         resolve({ ok: !error, code: error?.code ?? 0, stdout: String(stdout || '').trim(), stderr: String(stderr || error?.message || '').trim() });
       });
       child.on('error', (error) => resolve({ ok: false, code: error?.code ?? 'spawn_error', stdout: '', stderr: String(error?.message || error) }));

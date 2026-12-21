@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
-import { resolveGitExecutable, resolveGhExecutable, fixedPathEnv } from './executables.js';
+import { resolveGitExecutable, resolveGhExecutable, fixedPathEnv, hiddenSpawnOptions } from './executables.js';
 import { formatSimpleReport, wrapDetails } from './simple-report.js';
 
 /**
@@ -23,7 +23,7 @@ function run(command, args, cwd) {
     const exeArgs = isNodeScript ? [command, ...args] : args;
     if (!exe) return done({ ok: false, code: 'spawn_error', stdout: '', stderr: `${command} executable not found in fixed install locations; PATH lookup is not used.` });
     try {
-      const child = execFile(exe, exeArgs, { cwd, timeout: 120000, env: fixedPathEnv() }, (error, stdout, stderr) => {
+      const child = execFile(exe, exeArgs, hiddenSpawnOptions({ cwd, timeout: 120000, env: fixedPathEnv() }), (error, stdout, stderr) => {
         done({
           ok: !error,
           code: error?.code ?? 0,

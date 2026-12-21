@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
-import { resolveNpmCli, fixedPathEnv } from './executables.js';
+import { resolveNpmCli, fixedPathEnv, hiddenSpawnOptions } from './executables.js';
 
 
 async function runNpmTest(repoPath) {
@@ -27,12 +27,11 @@ async function runNpmTest(repoPath) {
   return new Promise((resolve) => {
     const npmCli = resolveNpmCli();
     if (!npmCli) return resolve({ status: 'not_available', exitCode: null, stdout: '', stderr: 'npm CLI not found beside Node; PATH lookup is not used.' });
-    const child = spawn(process.execPath, [npmCli, 'test'], {
+    const child = spawn(process.execPath, [npmCli, 'test'], hiddenSpawnOptions({
       cwd: safeRepoPath,
       stdio: ['ignore', 'pipe', 'pipe'],
-      shell: false,
       env: fixedPathEnv()
-    });
+    }));
     
     let stdout = '';
     let stderr = '';

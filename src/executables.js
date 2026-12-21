@@ -30,6 +30,13 @@ export function resolveNpmCli(exists = (f) => fs.existsSync(f), execPath = proce
   ];
   return resolveFixedExecutable(candidates, exists);
 }
+/** Every child process goes through here: on Windows a spawn/execFile
+ * without windowsHide flashes a console window open/closed (git sync and
+ * heartbeat run every minute, so terminals kept popping up on Raj's
+ * laptop). shell:false always; callers pass only cwd/timeout/env/stdio. */
+export function hiddenSpawnOptions(options = {}) {
+  return { ...options, windowsHide: true, shell: false };
+}
 export function fixedPathEnv(env = process.env) {
   const fixed = process.platform === 'win32'
     ? 'C:\\Windows\\system32;C:\\Windows;C:\\Program Files\\Git\\cmd;C:\\Program Files\\GitHub CLI'

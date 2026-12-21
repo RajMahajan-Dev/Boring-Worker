@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
-import { resolveGitExecutable, fixedPathEnv } from './executables.js';
+import { resolveGitExecutable, fixedPathEnv, hiddenSpawnOptions } from './executables.js';
 
 /**
  * Project basics Scout: dependencies, requirements, env, secrets, repo
@@ -188,7 +188,7 @@ async function gitTracked(root, rel) {
   const git = resolveGitExecutable();
   if (!git) return false;
   return new Promise((resolve) => {
-    execFile(git, ['ls-files', '--error-unmatch', '--', rel], { cwd: root, timeout: 10000, env: fixedPathEnv() },
+    execFile(git, ['ls-files', '--error-unmatch', '--', rel], hiddenSpawnOptions({ cwd: root, timeout: 10000, env: fixedPathEnv() }),
       (err, stdout) => resolve(!err && String(stdout).trim() === rel));
   });
 }
