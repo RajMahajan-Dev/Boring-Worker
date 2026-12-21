@@ -92,13 +92,66 @@ function checkPackage(root, pkgText, lockText, list) {
   }
 }
 
+// Manual linear scans (no backtracking regex) for line parsing.
+const isNameChar = (c) => /[A-Za-z0-9_.-]/.test(c);
+const isSpace = (c) => c === ' ' || c === '\t';
+function parseRequirement(line) {
+  let i = 0;
+  while (i < line.length && isNameChar(line[i])) i++;
+  if (i === 0) return null;
+  const name = line.slice(0, i);
+  if (line[i] === '[') { const close = line.indexOf(']', i); if (close === -1) return null; i = close + 1; }
+  while (isSpace(line[i])) i++;
+  let op = null;
+  for (const candidate of ['==', '>=', '<=', '~=', '!=', '>', '<']) {
+    if (line.startsWith(candidate, i)) { op = candidate; i += candidate.length; break; }
+  }
+  while (isSpace(line[i])) i++;
+  const versionStart = i;
+  while (i < line.length && line[i] !== ';' && !isSpace(line[i])) i++;
+  if (op && i === versionStart) return null;
+  while (isSpace(line[i])) i++;
+  if (i < line.length && line[i] !== ';') return null;
+  return { name, op };
+}
+function parseQuotedDep(raw) {
+  const open = raw.indexOf('"');
+  if (open === -1) return null;
+  const close = raw.indexOf('"', open + 1);
+  if (close === -1) return null;
+  const inside = raw.slice(open + 1, close).trim();
+  let i = 0;
+  while (i < inside.length && isNameChar(inside[i])) i++;
+  if (i === 0) return null;
+  return { name: inside.slice(0, i), rest: inside.slice(i) };
+}
+function parseEnvExampleName(raw) {
+  let i = 0;
+  while (isSpace(raw[i])) i++;
+  if (raw[i] === '#') { i++; while (isSpace(raw[i])) i++; }
+  const start = i;
+  if (!/[A-Z_]/.test(raw[i] || '')) return null;
+  i++;
+  while (i < raw.length && /[A-Z0-9_]/.test(raw[i])) i++;
+  const name = raw.slice(start, i);
+  while (isSpace(raw[i])) i++;
+  return raw[i] === '=' ? name : null;
+}
+function hasWorkflowJobs(text) {
+  return text.split(/\r?\n/).some((l) => l.trimStart().startsWith('jobs:'));
+}
+function hasRunsOn(text) {
+  return text.split(/\r?\n/).some((l) => l.trimStart().startsWith('runs-on:'));
+}
+
 function checkRequirements(file, text, list) {
   const seen = new Map();
   text.split(/\r?\n/).forEach((raw, i) => {
     const line = raw.trim();
     if (!line || line.startsWith('#') || line.startsWith('-')) return;
-    const m = line.match(/^([A-Za-z0-9_.-]+)(\[[^\]]*\])?\s*(==|>=|<=|~=|!=|>|<)?\s*([^;\s]*)/);
-    if (!m || !/^[A-Za-z0-9_.-]+(\[[^\]]*\])?\s*(==|>=|<=|~=|!=|>|<)?\s*[^;\s]*\s*(;.*)?$/.test(line)) {
+    const parsed = parseRequirement(line);
+    const m = parsed ? [line, parsed.name, null, parsed.op] : null;
+    if (!m) {
       finding(list, { title: `Invalid ${file} line`, detail: `Line ${i + 1} does not look like a valid package requirement.`, suggestion: 'Fix this line to the form name==version, or remove it.', file, line: i + 1, severity: 'complex' });
       return;
     }
@@ -118,7 +171,8 @@ function checkPyproject(text, list) {
   lines.forEach((raw, i) => {
     if (/dependencies\s*=\s*\[/.test(raw)) inDeps = true;
     if (inDeps) {
-      const m = raw.match(/"([A-Za-z0-9_.-]+)\s*([^"]*)"/);
+      const dep = parseQuotedDep(raw);
+      const m = dep ? [raw, dep.name, dep.rest] : null;
       if (m && !/(==|>=|<=|~=)/.test(m[2])) {
         finding(list, { title: `Unpinned package "${m[1]}" in pyproject.toml`, detail: `"${m[1]}" has no version pin.`, suggestion: `Pin "${m[1]}" to a tested version. Marigold does not invent a version.`, file: 'pyproject.toml', line: i + 1 });
       }
@@ -194,8 +248,8 @@ export async function runProjectChecks(repositoryPath, options = {}) {
   const exampleVars = new Map();
   if (envExample) {
     envExample.split(/\r?\n/).forEach((raw, i) => {
-      const m = raw.match(/^\s*#?\s*([A-Z_][A-Z0-9_]*)\s*=/);
-      if (m) exampleVars.set(m[1], i + 1);
+      const envName = parseEnvExampleName(raw);
+      if (envName) exampleVars.set(envName, i + 1);
     });
     for (const [name, loc] of usedVars) {
       if (!exampleVars.has(name)) {
@@ -252,7 +306,7 @@ export async function runProjectChecks(repositoryPath, options = {}) {
     if (tabLine !== -1) {
       finding(list, { title: `Workflow ${name} uses tab characters`, detail: 'YAML does not allow tabs for indentation; the workflow can fail to load.', suggestion: 'Replace tabs with spaces in this file.', file: rel, line: tabLine + 1, severity: 'complex' });
     }
-    if (/^\s*jobs\s*:/m.test(text) && !/runs-on\s*:/.test(text)) {
+    if (hasWorkflowJobs(text) && !hasRunsOn(text)) {
       finding(list, { title: `Workflow ${name} has jobs but no runs-on`, detail: 'A job without runs-on cannot start.', suggestion: 'Add runs-on (for example ubuntu-latest) to each job.', file: rel, line: lineOf(text, 'jobs:'), severity: 'complex' });
     }
   }

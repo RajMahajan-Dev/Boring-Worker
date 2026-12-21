@@ -1,5 +1,6 @@
 import { runNightShift, resumeNightShift } from './omega-workflow.js';
 import fs from 'node:fs/promises';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path.js';
 import { queueCloudEvent } from './cloud-db.js';
@@ -46,7 +47,7 @@ export async function launchNightShift(options) {
   let passNumber = 0;
 
   // Create a summary log file for this launch session
-  const launchId = `launch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const launchId = `launch-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const launchLogPath = safeJoinInside(logDir, `${launchId}.jsonl`);
   const summaryPath = safeJoinInside(logDir, `${launchId}-summary.json`);
 
@@ -65,7 +66,7 @@ export async function launchNightShift(options) {
     while (Date.now() < endTime) {
       passNumber++;
       const passStartTime = Date.now();
-      const runId = `nightshift-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const runId = `nightshift-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
       
       console.log(`\n[LAUNCHER] Pass ${passNumber} starting (runId: ${runId})`);
       

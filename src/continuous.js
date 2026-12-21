@@ -63,7 +63,7 @@ export function reportStatusLabel(status, finishedAt) {
 }
 async function writeAtomic(file, content) {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0,8)}`;
   await fs.writeFile(tmp, content, 'utf8');
   await fs.rename(tmp, file);
 }

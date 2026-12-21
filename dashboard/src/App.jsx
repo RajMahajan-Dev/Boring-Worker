@@ -429,7 +429,7 @@ export default function App() {
   const [brand, setBrand] = useState('Boring-Worker');
   const [repoLink, setRepoLink] = useState('');
   const [repositories, setRepositories] = useState([{ repositoryPath: '.', label: 'Boring-Worker (this repo)' }]);
-  const [selectedRepo, setSelectedRepo] = useState(() => { try { return localStorage.getItem('marigold-selected-repo') || '.'; } catch { return '.'; } });
+  const [selectedRepo, setSelectedRepo] = useState('.'); // backend persists selection; never store user input in browser storage
   const [repoStatus, setRepoStatus] = useState('');
   const [modal, setModal] = useState('');
   const [view, setView] = useState(null);
@@ -479,7 +479,6 @@ export default function App() {
       if (body.repositories?.length) setRepositories(body.repositories);
       if (res.ok && body.repositoryPath) {
         setSelectedRepo(body.repositoryPath);
-        try { localStorage.setItem('marigold-selected-repo', body.repositoryPath); } catch { /* private mode */ }
         setRepoLink('');
       }
       setRepoStatus(body.message || body.error || 'Repository add failed');
@@ -488,7 +487,6 @@ export default function App() {
   };
   const onSelectRepo = async (value) => {
     setSelectedRepo(value);
-    try { localStorage.setItem('marigold-selected-repo', value); } catch { /* private mode */ }
     const res = await fetch('/api/repositories', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ select: value }) }).catch(() => null);
     setRepoStatus(res?.ok ? `Selected repository: ${value === '.' ? 'Boring-Worker (this repo)' : value}. Start run will use it.` : 'Select failed');
