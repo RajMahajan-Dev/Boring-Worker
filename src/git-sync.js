@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { resolveRepositoryPath } from './safe-path.js';
+import { resolveGitExecutable, fixedPathEnv } from './executables.js';
 
 /**
  * Auto-sync with the remote repository (Continuous Mode, PR/apply-safe).
@@ -11,8 +12,10 @@ import { resolveRepositoryPath } from './safe-path.js';
 
 export function runGit(args, cwd, timeout = 60000) {
   return new Promise((resolve) => {
+    const gitExe = resolveGitExecutable();
+    if (!gitExe) return resolve({ ok: false, code: 'spawn_error', stdout: '', stderr: 'git executable not found in fixed install locations; PATH lookup is not used.' });
     try {
-      const child = execFile('git', args, { cwd, timeout }, (error, stdout, stderr) => {
+      const child = execFile(gitExe, args, { cwd, timeout, env: fixedPathEnv() }, (error, stdout, stderr) => {
         resolve({ ok: !error, code: error?.code ?? 0, stdout: String(stdout || '').trim(), stderr: String(stderr || error?.message || '').trim() });
       });
       child.on('error', (error) => resolve({ ok: false, code: error?.code ?? 'spawn_error', stdout: '', stderr: String(error?.message || error) }));

@@ -402,8 +402,8 @@ function Reports({ d, onSpeak, onView }) {
       {!d.runs.length && <div className="empty-state">No runs yet.</div>}</section></>;
 }
 function Modal({ title: heading, onClose, children }) {
-  return <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-    <section className="modal"><div className="modal-head"><h2>{heading}</h2><button onClick={onClose}><X size={17} /></button></div>{children}</section></div>;
+  return <div className="modal-backdrop"><button type="button" className="modal-dismiss" aria-label="Close dialog" onClick={onClose} />
+    <section className="modal" role="dialog" aria-modal="true" aria-label={heading}><div className="modal-head"><h2>{heading}</h2><button onClick={onClose}><X size={17} /></button></div>{children}</section></div>;
 }
 
 export default function App() {

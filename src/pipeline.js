@@ -539,7 +539,7 @@ function buildFailedResult(repositoryPath, mode, startedAt, startTime, timeline,
   // Log run_failed
   if (runId && logFilePath) {
     const runFailedEntry = createLogEntry(runId, 'run_failed', null, 'failed', repositoryPath, mode, durationMs, 'Pipeline failed.', errorMsg);
-    writeLogEntry(runFailedEntry, logFilePath);
+    void writeLogEntry(runFailedEntry, logFilePath);
   }
   
   return {

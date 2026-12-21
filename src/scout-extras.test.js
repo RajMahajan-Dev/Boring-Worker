@@ -138,3 +138,23 @@ test('continuous: broken link proposed in PR, morning report in markdown', async
     assert.ok(events.some((e) => e.event === 'link_check'));
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
+
+test('fetchSonarIssues loads SONAR_TOKEN from local .env file', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sonar-env-'));
+  const envFile = path.join(dir, '.env');
+  await fs.writeFile(envFile, 'SONAR_TOKEN=from-env-file\nSONAR_PROJECT_KEY=RajMahajan-Dev_Boring-Worker\n');
+  const saved = process.env.SONAR_TOKEN;
+  delete process.env.SONAR_TOKEN;
+  try {
+    let auth = '';
+    const res = await fetchSonarIssues({ envFile, fetchFn: async (url, init) => { auth = init.headers.Authorization; return { ok: true, json: async () => ({ issues: [] }) }; } });
+    assert.strictEqual(res.status, 'completed');
+    assert.ok(Buffer.from(auth.replace('Basic ', ''), 'base64').toString().startsWith('from-env-file:'));
+  } finally {
+    if (saved === undefined) delete process.env.SONAR_TOKEN; else process.env.SONAR_TOKEN = saved;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

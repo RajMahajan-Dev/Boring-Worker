@@ -11,3 +11,5 @@
 @media(max-width:680px){.data-toolbar{align-items:flex-start;flex-direction:column}.table-tools{width:100%;flex-wrap:wrap}.searchbox{flex:1}.searchbox input{width:100%;min-width:65px}.collection-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.abc-summary{grid-template-columns:1fr}.report-grid{grid-template-columns:1fr}.section-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.sidebar.collapsed{width:48px;flex-basis:48px}}
 .line-area{fill:#52c58b;opacity:.14;stroke:none}.line-muted-strong{fill:none;stroke:#b9c0bd;stroke-width:1.6;stroke-linejoin:round}.dot-hover{fill:transparent;stroke:none}.dot-simple{fill:#52c58b}.dot-complex{fill:#f3c34b;stroke:#fdf0d3}.dot-extreme{fill:#e0655a;stroke:#fbe3e0}.chart-empty{fill:#a3a8a7;font-size:11px;font-family:'DM Sans'}.dark-mode .grid-lines line{stroke:#3a3f3d}.dark-mode .line-muted-strong{stroke:#6d7473}
 .line-chart .dot,.line-chart .line-main,.line-chart .line-muted-strong{vector-effect:non-scaling-stroke}
+
+.modal-dismiss{position:absolute;inset:0;border:0;background:transparent;cursor:pointer}.modal{position:relative}

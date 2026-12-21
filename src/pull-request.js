@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
+import { resolveGitExecutable, resolveGhExecutable, fixedPathEnv } from './executables.js';
 
 /**
  * Pull-request mode. Agents never push to main and never merge.
@@ -17,10 +18,11 @@ function run(command, args, cwd) {
     // A .js mock/tool runs through Node itself: works on Windows and Linux,
     // unlike a .sh script (spawn EFTYPE on Windows) or a .cmd shim.
     const isNodeScript = /\.(?:js|mjs|cjs)$/i.test(String(command));
-    const exe = isNodeScript ? process.execPath : command;
+    const exe = isNodeScript ? process.execPath : command === 'git' ? resolveGitExecutable() : command === 'gh' ? resolveGhExecutable() : null;
     const exeArgs = isNodeScript ? [command, ...args] : args;
+    if (!exe) return done({ ok: false, code: 'spawn_error', stdout: '', stderr: `${command} executable not found in fixed install locations; PATH lookup is not used.` });
     try {
-      const child = execFile(exe, exeArgs, { cwd, timeout: 120000 }, (error, stdout, stderr) => {
+      const child = execFile(exe, exeArgs, { cwd, timeout: 120000, env: fixedPathEnv() }, (error, stdout, stderr) => {
         done({
           ok: !error,
           code: error?.code ?? 0,

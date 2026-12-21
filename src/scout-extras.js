@@ -23,10 +23,13 @@ function withTimeout(fetchFn, url, init, timeoutMs) {
 export function extractLinks(content, maxLinks = 20) {
   if (!content) return [];
   const found = new Set();
-  const re = /https?:\/\/[^\s<>"'`)\]]+/g;
-  let match;
-  while ((match = re.exec(content)) !== null && found.size < maxLinks) {
-    const url = match[0].replace(/[.,;:!?]+$/, '').replace(/\)+$/, '');
+  for (const token of String(content).split(/[\s<>"'`]+/)) {
+    if (found.size >= maxLinks) break;
+    const start = token.indexOf('http');
+    if (start === -1) continue;
+    let url = token.slice(start);
+    if (!url.startsWith('http://') && !url.startsWith('https://')) continue;
+    while (url && '.,;:!?)]}'.includes(url[url.length - 1])) url = url.slice(0, -1);
     try { new URL(url); found.add(url); } catch { /* not a real URL */ }
   }
   return [...found];
@@ -75,6 +78,9 @@ export async function checkBrokenLinks(repositoryPath, options = {}) {
  * SONAR_PROJECT_KEY defaults to this repo's project.
  */
 export async function fetchSonarIssues(options = {}) {
+  if (!options.env && typeof process.loadEnvFile === 'function') {
+    try { process.loadEnvFile(options.envFile || '.env'); } catch { /* no .env: sonar_skipped, run continues */ }
+  }
   const env = options.env || process.env;
   const token = options.sonarToken || env.SONAR_TOKEN || '';
   const projectKey = options.sonarProjectKey || env.SONAR_PROJECT_KEY || DEFAULT_SONAR_PROJECT_KEY;
@@ -83,7 +89,8 @@ export async function fetchSonarIssues(options = {}) {
   }
   const fetchFn = options.fetchFn || globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10000;
-  const host = (options.sonarHost || env.SONAR_HOST_URL || 'https://sonarcloud.io').replace(/\/+$/, '');
+  let host = String(options.sonarHost || env.SONAR_HOST_URL || 'https://sonarcloud.io');
+  while (host.endsWith('/')) host = host.slice(0, -1);
   const url = `${host}/api/issues/search?componentKeys=${encodeURIComponent(projectKey)}&resolved=false&ps=20`;
   try {
     const auth = Buffer.from(`${token}:`).toString('base64');

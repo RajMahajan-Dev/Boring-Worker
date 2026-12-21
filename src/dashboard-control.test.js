@@ -70,3 +70,13 @@ test('control endpoint: allowlist validation and truthful not-running errors', a
     server.close();
   }
 });
+
+test('repository allowlist: only server-discovered repos selectable', async () => {
+  const { validateRepositoryPath, discoverRepositories } = await import('./dashboard-server.js');
+  assert.ok(validateRepositoryPath('.'), 'root allowed');
+  assert.ok(validateRepositoryPath('examples/sample-service'), 'example allowed');
+  for (const bad of ['../outside', '/etc', 'C:\\Windows', '--help', '.;rm', 'examples/unknown', 'dashboard', 'node_modules', 'examples/sample-service/../../etc', '']) {
+    assert.strictEqual(validateRepositoryPath(bad), null, `rejects ${bad}`);
+  }
+  assert.ok(discoverRepositories().has('examples/typo-service'));
+});

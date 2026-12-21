@@ -33,7 +33,8 @@ export function redactDeep(value) {
 
 export function cloudConfig(env = process.env) {
   const enabled = String(env.MARIGOLD_CLOUD_SYNC ?? 'on').toLowerCase() !== 'off';
-  const url = String(env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  let url = String(env.SUPABASE_URL || '').trim();
+  while (url.endsWith('/')) url = url.slice(0, -1);
   const serviceKey = String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
   const anonKey = String(env.SUPABASE_ANON_KEY || '').trim();
   const key = serviceKey || anonKey;

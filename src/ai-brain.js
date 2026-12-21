@@ -68,7 +68,13 @@ export function parseAiJson(content) {
   if (typeof content !== 'string' || !content.trim()) return null;
   const text = content.trim();
   const candidates = [];
-  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) candidates.push(m[1].trim());
+  for (let at = text.indexOf('```'); at !== -1;) {
+    const bodyStart = text.indexOf('\n', at);
+    const end = bodyStart === -1 ? -1 : text.indexOf('```', bodyStart + 1);
+    if (end === -1) break;
+    candidates.push(text.slice(bodyStart + 1, end).trim());
+    at = text.indexOf('```', end + 3);
+  }
   candidates.push(text);
   // Balanced {...} / [...] substrings, so prose around the JSON is ignored.
   for (let i = 0; i < text.length; i++) {

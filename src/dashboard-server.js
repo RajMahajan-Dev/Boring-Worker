@@ -2,7 +2,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs/promises';
-import { statSync, openSync } from 'node:fs';
+import { statSync, openSync, readdirSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { runPipeline } from './pipeline.js';
@@ -17,31 +17,44 @@ const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
 
 const SERVER_STARTED_AT = Date.now();
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json());
 
 /**
- * Production repository path: a relative path inside the project root
- * ('.' for the root itself). Absolute paths, traversal outside the
- * root, and dependency/VCS folders are rejected.
+ * Repository allowlist (Sonar S6350): user input only selects a key.
+ * Values are canonical paths built server-side from directory names
+ * discovered on disk; no user-derived string reaches spawn/pipeline.
  */
-export function validateRepositoryPath(repoPath) {
-  // Sanitizer at the API boundary (Sonar S2083): returns the resolved
-  // absolute path inside the project root, or null. Handlers pass only
-  // this sanitized value downstream, never raw request input.
-  if (!repoPath || typeof repoPath !== 'string' || repoPath.length > 300 || repoPath.includes('\0')) return null;
-  if (path.isAbsolute(repoPath) || /^[a-zA-Z]:/.test(repoPath)) return null;
-  const resolved = resolveRepositoryPath(repoPath, { baseDir: PROJECT_ROOT, allowedRoot: PROJECT_ROOT });
-  if (!resolved) return null;
-  const rel = path.relative(PROJECT_ROOT, resolved);
-  if (rel.split(path.sep).some((part) => ['node_modules', '.git', 'logs', 'runs'].includes(part))) return null;
+const REPO_EXCLUDE = new Set(['node_modules', '.git', 'logs', 'runs', 'dashboard', '.omega']);
+function isRepoDir(abs) {
   try {
-    const readme = safeJoinInside(resolved, 'README.md');
-    const pkg = safeJoinInside(resolved, 'package.json');
-    if (!readme || !pkg || !statSync(readme).isFile() || !statSync(pkg).isFile()) return null;
-  } catch {
-    return null;
-  }
-  return resolved;
+    const readme = safeJoinInside(abs, 'README.md');
+    const pkg = safeJoinInside(abs, 'package.json');
+    return Boolean(readme && pkg && statSync(readme).isFile() && statSync(pkg).isFile());
+  } catch { return false; }
+}
+export function discoverRepositories(root = PROJECT_ROOT) {
+  const found = new Map();
+  if (isRepoDir(root)) found.set('.', root);
+  const scan = (abs, rel, depth) => {
+    if (depth > 2) return;
+    let entries = [];
+    try { entries = readdirSync(abs, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || REPO_EXCLUDE.has(entry.name) || entry.name.startsWith('.')) continue;
+      const childAbs = path.join(abs, entry.name);
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (isRepoDir(childAbs)) found.set(childRel, childAbs);
+      scan(childAbs, childRel, depth + 1);
+    }
+  };
+  scan(root, '', 1);
+  return found;
+}
+export function validateRepositoryPath(repoPath) {
+  if (!repoPath || typeof repoPath !== 'string' || repoPath.length > 300) return null;
+  const key = repoPath.replace(/\\/g, '/').replace(/^\.\//, '');
+  return discoverRepositories().get(key) ?? null;
 }
 
 app.get('/api/health', (req, res) => {
