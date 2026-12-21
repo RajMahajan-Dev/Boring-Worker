@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { runPipeline } from './pipeline.js';
 import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 import { getCloudDb, queueCloudEvent } from './cloud-db.js';
+import { buildActivitySeries } from './chart-series.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -120,7 +121,7 @@ app.get('/api/logs', async (req, res) => {
     try {
       const files = await fs.readdir(LOGS_DIR);
       for (const file of files) {
-        if (file.endsWith('.jsonl')) {
+        if (file.startsWith('nightshift-') && file.endsWith('.jsonl')) { // cloud-queue.jsonl is an upload queue, not history
           const safeLogFile = safeJoinInside(LOGS_DIR, file);
           if (!safeLogFile) continue;
           const content = await fs.readFile(safeLogFile, 'utf8');
@@ -190,7 +191,7 @@ app.get('/api/logs', async (req, res) => {
     let aiThoughtCount = 0;
     for (const event of allLines) {
       const sev = event.event === 'task_completed' ? [1, 'simple'] : event.event === 'task_proposed' ? [2, 'complex'] : event.event === 'task_blocked' ? [3, 'extreme'] : null;
-      if (sev) { severityCounts[sev[1]]++; severityPoints.push({ x: severityPoints.length + 1, y: sev[0], severity: sev[1], command: event.command || '' }); }
+      if (sev) { severityCounts[sev[1]]++; severityPoints.push({ x: severityPoints.length + 1, y: sev[0], severity: sev[1], command: event.command || '', timestamp: event.timestamp || null }); }
       else if (event.event === 'heartbeat') { heartbeatCount++; lastHeartbeatAt = event.timestamp; }
       else if (event.event === 'ai_thought') aiThoughtCount++;
       if (event.agent && Number.isFinite(event.durationMs)) {
@@ -214,6 +215,7 @@ app.get('/api/logs', async (req, res) => {
       aiThoughtCount,
       severityCounts,
       severityPoints,
+      series: buildActivitySeries(allLines),
       agentDurationsMs,
       totalRuns: recentRuns.length,
       finishedRuns: finishedRuns.length,

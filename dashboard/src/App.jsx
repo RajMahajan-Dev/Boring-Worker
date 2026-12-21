@@ -86,6 +86,7 @@ function derive(data) {
     agents: Object.values(agentStates), tasks,
     severityPointsAll: metrics.severityPoints?.length ? metrics.severityPoints : severityPoints,
     metrics,
+    series: metrics.series?.points ? metrics.series : { bucketLabel: '1 min', points: [] },
     heartbeats: metrics.heartbeatCount ?? events.filter((e) => e.event === 'heartbeat').length,
     lastHeartbeat: metrics.lastHeartbeatAt || [...events].reverse().find((e) => e.event === 'heartbeat')?.timestamp || null,
     commitsPulled: events.filter((e) => e.event === 'remote_update').length,
@@ -118,14 +119,42 @@ function MetricCard({ name, value, change, caption, kind = 'up' }) {
   return <article className="metric-card"><div className="metric-head"><span>{name}</span><Change value={change} kind={kind} /></div>
     <div className="metric-value">{value}</div><div className="metric-foot">{caption}</div></article>;
 }
+const niceMax = (n) => { if (n <= 4) return 4; const pow = 10 ** Math.floor(Math.log10(n)); return Math.ceil(n / pow) * pow; };
+const chartTime = (t) => t ? new Date(t).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—';
+// Main line graph: raw log events bucketed by time (backend series).
+// Green = cumulative events, grey = events in each bucket. Same Y unit
+// (events), zero buckets stay zero, hover shows exact raw counts.
+function ActivityChart({ series }) {
+  const points = series.points || [];
+  const maxY = niceMax(Math.max(0, ...points.map((p) => Math.max(p.cumEvents, p.events))));
+  const px = (i) => points.length < 2 ? 240 : 6 + (i / (points.length - 1)) * 468;
+  const py = (v) => 140 - (v / maxY) * 128;
+  const line = (key) => points.map((p, i) => `${px(i)},${py(p[key])}`).join(' ');
+  const area = points.length > 1 ? `6,140 ${line('events')} 474,140` : '';
+  return <svg className="line-chart" viewBox="0 0 480 150" preserveAspectRatio="none" role="img" aria-label="Agent activity over time graph">
+    <g className="grid-lines">{[12, 54, 97, 140].map((y) => <line key={y} x1="0" x2="480" y1={y} y2={y} />)}</g>
+    {points.length > 1 && <polygon points={area} className="line-area" />}
+    {points.length > 1 && <polyline points={line('events')} className="line-muted-strong" />}
+    {points.length > 1 && <polyline points={line('cumEvents')} className="line-main" />}
+    {points.map((p, i) => <g key={i}>
+      <circle cx={px(i)} cy={py(p.cumEvents)} r="7" className="dot-hover"><title>{`${chartTime(p.t)} · ${fmt(p.events)} events this ${series.bucketLabel} · ${fmt(p.cumEvents)} total · ${fmt(p.agentCompleted)} agent completions · ${fmt(p.heartbeats)} heartbeats · tasks solved ${fmt(p.cumSolved)}, proposed ${fmt(p.cumProposed)}, blocked ${fmt(p.cumBlocked)}`}</title></circle>
+      {(i === points.length - 1 || p.events === Math.max(...points.map((q) => q.events))) &&
+        <circle cx={px(i)} cy={py(p.cumEvents)} r="3.5" className="dot" />}
+    </g>)}
+    {!points.length && <text x="240" y="80" textAnchor="middle" className="chart-empty">Waiting for first run</text>}
+  </svg>;
+}
 function SeverityChart({ points }) {
   const maxX = Math.max(1, points.length);
-  const px = (p) => ((p.x - 1) / Math.max(1, maxX - 1 || 1)) * 470 + 5;
-  const xy = points.map((p) => `${px(p)},${140 - p.y * 38}`).join(' ');
+  const px = (p) => points.length < 2 ? 240 : ((p.x - 1) / Math.max(1, maxX - 1)) * 462 + 9;
+  const py = (p, i) => 140 - p.y * 38 + ((i % 3) - 1) * 3; // slight jitter so same-severity dots stay visible
+  // Step line: severity is per task, so hold each value until the next task.
+  const step = points.map((p, i) => i === 0 ? `M ${px(p)} ${py(p, i)}` : `H ${px(p)} V ${py(p, i)}`).join(' ');
   return <svg className="line-chart" viewBox="0 0 480 150" preserveAspectRatio="none" role="img" aria-label="Tasks by severity graph">
     <g className="grid-lines">{[26, 64, 102, 140].map((y) => <line key={y} x1="0" x2="480" y1={y} y2={y} />)}</g>
-    {points.length > 1 && <polyline points={xy} className="line-main" />}
-    {points.map((p, i) => <circle key={i} cx={px(p)} cy={140 - p.y * 38} r="4" className="dot"><title>{`Task ${p.x}: ${p.severity}${p.command ? ' — ' + p.command : ''}`}</title></circle>)}
+    {points.length > 1 && <path d={step} className="line-main" />}
+    {points.map((p, i) => <circle key={i} cx={px(p)} cy={py(p, i)} r="4" className={'dot dot-' + p.severity}><title>{`Task ${p.x}: ${title(p.severity)}${p.command ? ' — ' + p.command : ''}${p.timestamp ? ' · ' + chartTime(p.timestamp) : ''}`}</title></circle>)}
+    {!points.length && <text x="240" y="80" textAnchor="middle" className="chart-empty">No tasks yet — waiting</text>}
   </svg>;
 }
 function Bars({ points }) {
@@ -193,12 +222,14 @@ function Overview({ d, control, onControl, onSpeak, onSelect, onDecision }) {
     </div>
     <div className="dashboard-grid">
       <section className="panel sales-panel"><div className="panel-head">
-        <div><h3>Tasks by Severity</h3><p>X: number of tasks · Y: severity</p></div>
-        <div className="big-stats"><div><small><i className="legend" />Solved</small><strong>{fmt(d.counts.solved)}</strong></div>
-          <div><small><i className="legend grey" />Proposed</small><strong>{fmt(d.counts.proposed)}</strong></div></div></div>
-        <div className="chart-labels"><span>Extreme</span><span>Complex</span><span>Simple</span><span>0</span></div>
-        <SeverityChart points={d.severityPointsAll} />
-        <div className="axis-labels"><span>Task 1</span><span>{d.severityPointsAll.length ? `Task ${d.severityPointsAll.length}` : 'No tasks yet'}</span></div>
+        <div><h3>Agent Activity</h3><p>Raw log events per {d.series.bucketLabel} · X: time · Y: events</p></div>
+        <div className="big-stats"><div><small><i className="legend" />Total events</small><strong>{fmt(d.series.points.at(-1)?.cumEvents ?? d.metrics.totalEvents ?? 0)}</strong></div>
+          <div><small><i className="legend grey" />Per {d.series.bucketLabel}</small><strong>{fmt(Math.max(0, ...d.series.points.map((p) => p.events)))}</strong></div></div></div>
+        <div className="chart-labels">{[1, 2 / 3, 1 / 3, 0].map((f) => <span key={f}>{fmt(Math.round(niceMax(Math.max(0, ...d.series.points.map((p) => Math.max(p.cumEvents, p.events)))) * f))}</span>)}</div>
+        <ActivityChart series={d.series} />
+        <div className="axis-labels"><span>{d.series.points.length ? chartTime(d.series.points[0].t) : 'No events yet'}</span>
+          <span>{d.series.points.length > 2 ? chartTime(d.series.points[Math.floor(d.series.points.length / 2)].t) : ''}</span>
+          <span>{d.series.points.length ? chartTime(d.series.points.at(-1).t) : 'Waiting'}</span></div>
       </section>
       <section className="panel conversion-panel"><div className="panel-head">
         <div><h3>Agent Handoffs</h3><p>Scout → Triager → Fixer → Verifier → Reporter</p></div>
@@ -309,7 +340,7 @@ function Severity({ d, onOther }) {
       <div><small>Solved</small><strong>{fmt(d.counts.solved)}</strong></div></div>
     <div className="stacked">{rows.map(([name, n]) => <i key={name} style={{ flex: total ? Math.max(n, 0.01) : 0 }} />)}</div>
     <SeverityChart points={d.severityPointsAll} />
-    <div className="axis-labels"><span>Task 1</span><span>Extreme ↑</span><span>{d.severityPointsAll.length ? `Task ${d.severityPointsAll.length}` : 'No tasks yet'}</span></div>
+    <div className="axis-labels"><span>Task 1</span><span>Simple {fmt(all.simple)} · Complex {fmt(all.complex)} · Extreme {fmt(all.extreme)}</span><span>{d.severityPointsAll.length ? `Task ${d.severityPointsAll.length}` : 'No tasks yet'}</span></div>
     <div className="table-scroll"><table className="market-table"><thead><tr>{['Severity', 'Tasks', 'Share', 'Action'].map((t) => <th key={t}>{t}</th>)}</tr></thead>
       <tbody>{rows.map(([name, n, action]) => <tr key={name}><td>{name}</td><td>{fmt(n)}</td><td>{total ? `${Math.round((n / total) * 100)}%` : '0%'}</td><td>{action}</td></tr>)}</tbody></table></div>
     <button className="other-link" onClick={onOther}>View severity detail <ArrowRight size={13} /></button>
