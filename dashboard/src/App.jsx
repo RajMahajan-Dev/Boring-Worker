@@ -32,14 +32,15 @@ function derive(data) {
   const runs = data?.runs || [];
   const latest = data?.latestResult || null;
   const state = data?.continuousState || null;
-  const counts = state?.counts || latest?.counts || {
+  const report = data?.report || null; // single-run bundle: never mix runs
+  const counts = report?.counts || state?.counts || latest?.counts || {
     solved: latest?.summary?.appliedChanges ?? 0,
     planned: latest?.summary?.plannedChanges ?? 0,
     proposed: latest?.summary?.proposeInPr ?? 0,
     blocked: latest?.summary?.extremeHumanApproval ?? 0,
     remaining: state?.queue?.length ?? 0
   };
-  const ai = state?.aiStatus || latest?.aiStatus || [...events].reverse().find((e) => e.aiStatus)?.aiStatus || null;
+  const ai = report?.aiStatus || state?.aiStatus || latest?.aiStatus || [...events].reverse().find((e) => e.aiStatus)?.aiStatus || null;
   const aiStatus = !ai ? 'waiting' : ai.enabled === false ? 'waiting' : (ai.ai_status || ai.status || 'waiting');
   const severityPoints = [];
   const severityCounts = { simple: 0, complex: 0, extreme: 0 };
@@ -70,12 +71,13 @@ function derive(data) {
     agentStates[entry.agent].status = entry.status === 'failed' ? 'Failed' : 'Completed';
     agentStates[entry.agent].summary = entry.summary || agentStates[entry.agent].summary;
   }
+  const taskSource = report || state;
   const tasks = [
-    ...(state?.completed || []).map((t) => ({ ...t, outcome: 'Solved', severity: 'Simple' })),
-    ...(state?.proposed || []).map((t) => ({ ...t, outcome: 'Proposed in PR', severity: 'Complex' })),
-    ...(state?.blocked || []).map((t) => ({ ...t, outcome: 'Extreme approval', severity: 'Extreme' })),
-    ...(state?.planned || []).map((t) => ({ ...t, outcome: 'Planned', severity: 'Simple' })),
-    ...(state?.queue || []).map((t) => ({ ...(typeof t === 'string' ? { command: t } : t), outcome: 'Queued', severity: 'Waiting' }))
+    ...(taskSource?.completed || []).map((t) => ({ ...t, outcome: 'Solved', severity: 'Simple' })),
+    ...(taskSource?.proposed || []).map((t) => ({ ...t, outcome: 'Proposed in PR', severity: 'Complex' })),
+    ...(taskSource?.blocked || []).map((t) => ({ ...t, outcome: 'Extreme approval', severity: 'Extreme' })),
+    ...(taskSource?.planned || []).map((t) => ({ ...t, outcome: 'Planned', severity: 'Simple' })),
+    ...(taskSource?.queue || []).map((t) => ({ ...(typeof t === 'string' ? { command: t } : t), outcome: 'Queued', severity: 'Waiting' }))
   ];
   if (!tasks.length && latest?.results?.triager?.tasks) {
     for (const t of latest.results.triager.tasks) tasks.push({
@@ -91,14 +93,16 @@ function derive(data) {
     heartbeats: metrics.heartbeatCount ?? events.filter((e) => e.event === 'heartbeat').length,
     lastHeartbeat: metrics.lastHeartbeatAt || [...events].reverse().find((e) => e.event === 'heartbeat')?.timestamp || null,
     commitsPulled: events.filter((e) => e.event === 'remote_update').length,
-    aiThoughts: state?.aiThoughts?.length ?? latest?.aiThoughts?.length ?? events.filter((e) => e.event === 'ai_thought').length,
-    pullRequest: state?.pullRequest || latest?.pullRequest || null,
-    status: state?.status || latest?.status || runs[0]?.finalStatus || 'idle',
-    runId: state?.runId || latest?.runId || runs[0]?.runId || null,
-    spoken: state?.spokenSummary || latest?.spokenSummary || '',
-    markdown: state?.markdown || latest?.markdown || latest?.results?.reporter?.markdown || '',
-    sonarIssues: state?.scoutExtras?.counts?.sonarIssues ?? latest?.summary?.sonarIssues ?? null,
-    brokenLinks: state?.scoutExtras?.counts?.brokenLinks ?? latest?.summary?.brokenLinks ?? null
+    aiThoughts: report?.aiThoughts?.length ?? state?.aiThoughts?.length ?? latest?.aiThoughts?.length ?? events.filter((e) => e.event === 'ai_thought').length,
+    pullRequest: report?.pullRequest || state?.pullRequest || latest?.pullRequest || null,
+    status: report?.status || state?.status || latest?.status || runs[0]?.finalStatus || 'idle',
+    statusLabel: report?.statusLabel || title(report?.status || state?.status || latest?.status || 'idle'),
+    runId: report?.runId || state?.runId || latest?.runId || runs[0]?.runId || null,
+    spoken: report?.spokenSummary || '',
+    markdown: report?.markdown || '',
+    report,
+    sonarIssues: report?.scoutExtras?.counts?.sonarIssues ?? state?.scoutExtras?.counts?.sonarIssues ?? latest?.summary?.sonarIssues ?? null,
+    brokenLinks: report?.scoutExtras?.counts?.brokenLinks ?? state?.scoutExtras?.counts?.brokenLinks ?? latest?.summary?.brokenLinks ?? null
   };
 }
 
@@ -317,7 +321,7 @@ function Queue({ d, control, onView }) {
       ['Repository', 'Boring-Worker (.)', time(d.state?.startedAt || d.latest?.startedAt), control?.running ? 'Watching' : title(d.status)],
       ['Heartbeat', d.lastHeartbeat ? 'Repo checked' : 'No heartbeat yet', time(d.lastHeartbeat), d.lastHeartbeat ? 'Completed' : 'Waiting'],
       ['SonarQube Scout', d.sonarIssues === null ? 'Skipped (no SONAR_TOKEN)' : `${d.sonarIssues} issues`, '—', d.sonarIssues === null ? 'Waiting' : 'Completed'],
-      ['Success rate', d.metrics.successRate == null ? 'No finished runs yet' : `${Math.round(d.metrics.successRate*100)}% (${d.metrics.successfulRuns}/${d.metrics.finishedRuns} runs)`, time(d.metrics.runStartedAt), d.metrics.successRate == null ? 'Waiting' : 'Completed'],
+      ['Success rate (all runs)', d.metrics.overallSuccessRate == null ? 'No finished runs yet' : `${Math.round(d.metrics.overallSuccessRate*100)}% (${d.metrics.successfulRuns}/${d.metrics.finishedRuns} runs)`, time(d.metrics.runStartedAt), d.metrics.overallSuccessRate == null ? 'Waiting' : 'Completed'],
       ['Broken links', d.brokenLinks === null ? 'Not checked yet' : `${d.brokenLinks} broken`, '—', d.brokenLinks === null ? 'Waiting' : 'Completed'],
       ['Cloud DB (Supabase)', d.metrics.cloud ? `${title(d.metrics.cloud.state)} · pending ${fmt(d.metrics.cloud.pending)}` : 'Not configured', time(d.metrics.cloud?.lastSyncAt), d.metrics.cloud?.connected ? 'Completed' : 'Waiting']
     ]} /></>;
@@ -382,25 +386,33 @@ function PullRequest({ d, onView }) {
         `${r.counts?.solved ?? '—'} / ${r.counts?.proposed ?? '—'} / ${r.counts?.blocked ?? '—'}`, title(r.finalStatus || 'running')])} /></>;
 }
 function Reports({ d, onSpeak, onView }) {
-  const download = () => {
-    const url = URL.createObjectURL(new Blob([d.markdown || d.spoken || 'No report yet.'], { type: 'text/markdown' }));
-    const a = document.createElement('a'); a.href = url; a.download = 'marigold-report.md'; a.click(); URL.revokeObjectURL(url);
+  const r = d.report;
+  const download = (run) => {
+    const md = run?.markdown || d.markdown || d.spoken || 'No report yet.';
+    const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown' }));
+    const a = document.createElement('a'); a.href = url;
+    a.download = `marigold-report-${run?.runId || r?.runId || 'latest'}.md`; a.click(); URL.revokeObjectURL(url);
   };
+  const success = r?.successRate ?? d.metrics.successRate;
+  const runtime = r?.elapsedMs ?? d.metrics.runElapsedMs;
   const cards = [
-    [TrendingUp, 'Morning report', `Success rate ${d.metrics.successRate == null ? '—' : Math.round(d.metrics.successRate*100)+'%'} · runtime ${dur(d.metrics.runElapsedMs)}`, fmt((d.counts.solved || 0) + (d.counts.proposed || 0)), () => onView('Morning report', d.markdown || 'No report yet. Waiting for a real run.')],
-    [Volume2, 'Spoken summary', d.spoken || 'No spoken summary yet', title(d.aiStatus), onSpeak],
+    [TrendingUp, 'Morning report',
+      r ? `${r.statusLabel} · Success rate ${success == null ? '—' : Math.round(success*100)+'%'} (${(d.counts.solved||0)+(d.counts.planned||0)}/${d.counts.totalProcessed ?? 0} solved) · runtime ${dur(runtime)} · updated ${time(r.updatedAt)}${r.finishedAt ? ' · finished ' + time(r.finishedAt) : ''}` : 'No report yet. Waiting for a real run.',
+      fmt((d.counts.solved || 0) + (d.counts.proposed || 0)), () => onView('Morning report', d.markdown || 'No report yet. Waiting for a real run.')],
+    [Volume2, 'Spoken summary', d.spoken || 'No spoken summary yet', r?.statusLabel || title(d.status), onSpeak],
     [GitPullRequest, 'Pull request', d.pullRequest?.branch || 'No PR branch yet', title(d.pullRequest?.status || 'not created'),
-      () => d.pullRequest?.prUrl ? window.open(d.pullRequest.prUrl, '_blank') : onView('Pull request', 'No pull request created in the latest run.')],
+      () => d.pullRequest?.prUrl ? window.open(d.pullRequest.prUrl, '_blank') : onView('Pull request', d.markdown || 'No pull request created in the latest run.')],
     [Bot, 'AI handoffs', 'Ollama agent-to-agent thoughts', fmt(d.aiThoughts),
-      () => onView('AI handoffs', (d.state?.aiThoughts || d.latest?.aiThoughts || []).map((t) => `${title(t.agent)}: ${t.thought || t.summary || ''}`).join('\n') || `AI ${d.aiStatus}. No thoughts recorded.`)]
+      () => onView('AI handoffs', (r?.aiThoughts || []).map((t) => `${title(t.agent)}: ${t.thought || t.summary || ''}`).join('\n') || `AI ${d.aiStatus}. No thoughts recorded.`)]
   ];
   return <><div className="report-grid">{cards.map(([Icon, name, sub, value, action]) =>
     <article className="panel report-card" key={name}><div className="report-icon"><Icon size={18} /></div>
       <h3>{name}</h3><p>{sub}</p><strong>{value}</strong>
       <button onClick={action}><FileText size={13} />Open <ArrowRight size={13} /></button></article>)}</div>
     <section className="panel recent-report"><h3>Recent runs</h3>
-      {d.runs.map((r) => <div className="region-row" key={r.runId}><span>{r.runId}<small>{time(r.startedAt)} · {title(r.finalStatus || 'running')}</small></span>
-        <button className="text-action" onClick={download}><Download size={13} /> MD</button></div>)}
+      {d.runs.map((run) => <div className="region-row" key={run.runId}><span>{run.runId}
+        <small>{time(run.startedAt)} · {run.statusLabel || title(run.finalStatus || run.status || 'running')} · {run.summaryLine || ''} · {dur(run.durationMs)}{run.finishedAt ? ' · finished ' + time(run.finishedAt) : ''}</small></span>
+        <button className="text-action" onClick={() => download(run)}><Download size={13} /> MD</button></div>)}
       {!d.runs.length && <div className="empty-state">No runs yet.</div>}</section></>;
 }
 function Modal({ title: heading, onClose, children }) {

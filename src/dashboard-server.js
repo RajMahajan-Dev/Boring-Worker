@@ -10,11 +10,13 @@ import { resolveRepositoryPath, safeJoinInside } from './safe-path.js';
 import { getCloudDb, queueCloudEvent } from './cloud-db.js';
 import { buildActivitySeries } from './chart-series.js';
 import { addRepository, listRepositories, parseGitHubRepo } from './repo-link.js';
+import { buildReportBundle, enrichRun } from './report-bundle.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const DASHBOARD_DIST = path.join(PROJECT_ROOT, 'dashboard', 'dist');
 const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
+const RUNS_DIR = path.join(PROJECT_ROOT, 'runs');
 
 const SERVER_STARTED_AT = Date.now();
 const app = express();
@@ -192,25 +194,26 @@ app.get('/api/logs', async (req, res) => {
 
     const runsById = new Map();
     for (const event of allLines) {
-      if (event.event === 'run_started') {
+      if (!event.runId) continue;
+      if (!runsById.has(event.runId)) {
         runsById.set(event.runId, {
-          runId: event.runId,
-          startedAt: event.timestamp,
-          repositoryPath: event.repositoryPath,
-          mode: event.mode,
-          finalStatus: null,
-          counts: event.counts || null,
+          runId: event.runId, startedAt: event.timestamp,
+          repositoryPath: event.repositoryPath, mode: event.mode,
+          finalStatus: null, counts: event.counts || null,
+          lastEventAt: event.timestamp,
           decisions: { accepted: 0, rejected: 0, rerouted: 0 }
         });
-      } else if (event.event === 'run_completed' || event.event === 'run_failed' || event.event === 'run_interrupted') {
-        const run = runsById.get(event.runId);
-        if (run) {
-          run.finalStatus = event.status;
-          if (event.counts) run.counts = event.counts;
-        }
-      } else if (event.decision) {
-        const run = runsById.get(event.runId);
-        if (run && run.decisions) {
+      }
+      const run = runsById.get(event.runId);
+      run.lastEventAt = event.timestamp;
+      if (event.counts) run.counts = event.counts;
+      if (event.event === 'run_started') { run.startedAt = event.timestamp; run.repositoryPath = event.repositoryPath; run.mode = event.mode; }
+      if (['run_completed', 'run_failed', 'run_interrupted', 'run_stopped'].includes(event.event)) {
+        run.finalStatus = event.status;
+        run.finishedAt = event.timestamp;
+      }
+      if (event.decision) {
+        if (run.decisions) {
           if (event.decision === 'accepted') run.decisions.accepted++;
           else if (event.decision === 'rejected') run.decisions.rejected++;
           else if (event.decision === 'rerouted') run.decisions.rerouted++;
@@ -218,14 +221,42 @@ app.get('/api/logs', async (req, res) => {
       }
     }
 
-    const recentRuns = Array.from(runsById.values())
-      .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
-      .slice(0, 10);
-
     let latestResult = null;
     let continuousState = null;
     try { latestResult = JSON.parse(await fs.readFile(safeJoinInside(LOGS_DIR, 'latest-result.json'), 'utf8')); } catch { /* none yet */ }
     try { continuousState = JSON.parse(await fs.readFile(safeJoinInside(LOGS_DIR, 'continuous-state.json'), 'utf8')); } catch { /* none yet */ }
+
+    // Merge per-run files (result/checkpoint/report) so Recent runs and
+    // MD downloads carry each run's own updated simple report.
+    try {
+      const runDirs = await fs.readdir(RUNS_DIR, { withFileTypes: true });
+      for (const entry of runDirs) {
+        if (!entry.isDirectory()) continue;
+        const runId = entry.name;
+        const result = await readJsonSafe(safeJoinInside(RUNS_DIR, runId, 'result.json'));
+        const checkpoint = await readJsonSafe(safeJoinInside(RUNS_DIR, runId, 'checkpoint.json'));
+        if (!result && !checkpoint && !runsById.has(runId)) continue;
+        const run = runsById.get(runId) || { runId, decisions: { accepted: 0, rejected: 0, rerouted: 0 } };
+        run.result = result;
+        run.checkpoint = checkpoint;
+        run.startedAt = run.startedAt || result?.startedAt || checkpoint?.startedAt || null;
+        run.finishedAt = run.finishedAt || result?.finishedAt || checkpoint?.finishedAt || null;
+        run.status = result?.status || checkpoint?.status || run.status || null;
+        run.mode = run.mode || result?.mode || checkpoint?.mode || null;
+        run.repositoryPath = run.repositoryPath || result?.repositoryPath || checkpoint?.repositoryPath || null;
+        run.updatedAt = result?.updatedAt || checkpoint?.updatedAt || checkpoint?.reportUpdatedAt || null;
+        run.lastEventAt = run.lastEventAt || run.updatedAt;
+        try { run.markdown = await fs.readFile(safeJoinInside(RUNS_DIR, runId, 'report.md'), 'utf8'); } catch { run.markdown = result?.markdown || null; }
+        runsById.set(runId, run);
+      }
+    } catch { /* no runs dir yet */ }
+
+    const nowMs = Date.now();
+    const report = buildReportBundle({ latestResult, continuousState, nowMs });
+    const recentRuns = Array.from(runsById.values())
+      .sort((a, b) => new Date(b.startedAt || 0).getTime() - new Date(a.startedAt || 0).getTime())
+      .slice(0, 10)
+      .map((r) => enrichRun(r, nowMs));
 
     // Real live metrics for the dashboard. Every value is counted from
     // actual log events / run state; nothing is estimated or dummy.
@@ -252,8 +283,8 @@ app.get('/api/logs', async (req, res) => {
     }
     const finishedRuns = recentRuns.filter((r) => r.finalStatus);
     const successfulRuns = finishedRuns.filter((r) => ['passed', 'pr_ready', 'fix_pending'].includes(r.finalStatus)).length;
-    const runStartedAt = continuousState?.startedAt || latestResult?.startedAt || null;
-    const runFinishedAt = continuousState?.finishedAt || latestResult?.finishedAt || null;
+    const runStartedAt = report?.startedAt || null;
+    const runFinishedAt = report?.finishedAt || null;
     const metrics = {
       serverUptimeMs: now - SERVER_STARTED_AT,
       totalEvents: allLines.length,
@@ -267,8 +298,9 @@ app.get('/api/logs', async (req, res) => {
       totalRuns: recentRuns.length,
       finishedRuns: finishedRuns.length,
       successfulRuns,
-      successRate: finishedRuns.length ? successfulRuns / finishedRuns.length : null,
-      runElapsedMs: runStartedAt ? Math.max(0, (runFinishedAt ? new Date(runFinishedAt).getTime() : now) - new Date(runStartedAt).getTime()) : null,
+      successRate: report?.successRate ?? null,
+      overallSuccessRate: finishedRuns.length ? successfulRuns / finishedRuns.length : null,
+      runElapsedMs: report?.elapsedMs ?? null,
       runStartedAt,
       runFinishedAt,
       cloud: await getCloudDb().statusWithQueueFile()
@@ -280,6 +312,7 @@ app.get('/api/logs', async (req, res) => {
       runs: recentRuns,
       latestResult,
       continuousState,
+      report,
       metrics,
       skippedLines
     });

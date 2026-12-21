@@ -11,7 +11,7 @@ import { resolveRepositoryPath, safeJoinInside, redactForLog } from './safe-path
 import { createAiBrain, collectThought, collectTriagerThoughts, applyTriagerThought, recountTriage, formatAiThoughts, validSpokenSummary, aiStatusSnapshot } from './ai-brain.js';
 import { syncWithRemote, currentBranch, gitRootOf } from './git-sync.js';
 import { runScoutExtras, formatScoutExtras } from './scout-extras.js';
-import { queueCloudEvent, queueCloudResult } from './cloud-db.js';
+import { queueCloudEvent, queueCloudResult, getCloudDb } from './cloud-db.js';
 import { formatSimpleReport, formatLocation, wrapDetails } from './simple-report.js';
 
 const now = () => new Date().toISOString();
@@ -48,7 +48,24 @@ function spoken(state, status) {
   if (status === 'fix_pending') return `Marigold continuous mode planned ${c.planned} safe correction${c.planned === 1 ? '' : 's'} in dry-run and edited nothing. Review, then run with apply-safe.`;
   if (status === 'stopped') return `Marigold continuous mode stopped from the dashboard after ${c.totalProcessed} tasks. Checkpoint saved; resume continues without repeating completed tasks.`;
   if (status === 'interrupted') return `Marigold continuous mode stopped after ${c.totalProcessed} tasks. Checkpoint saved. Resume continues from the next unfinished task.`;
+  if (status === 'running') return `Marigold is running. Solved ${c.solved}, proposed ${c.proposed}, blocked ${c.blocked}, queue ${c.remaining}. AI ${state.aiStatus?.ai_status || state.aiStatus?.status || 'waiting'}. Report updates after each task.`;
   return 'Marigold continuous mode failed. Check the log and run again.';
+}
+
+export function reportSuccessRate(counts) {
+  const total = counts?.totalProcessed ?? ((counts?.solved||0)+(counts?.planned||0)+(counts?.proposed||0)+(counts?.blocked||0));
+  return total > 0 ? ((counts.solved||0)+(counts.planned||0)) / total : null;
+}
+export function reportStatusLabel(status, finishedAt) {
+  if (status === 'running') return 'Running';
+  if (['passed','pr_ready','fix_pending'].includes(status)) return finishedAt ? 'Completed' : 'Running';
+  return String(status || 'waiting').replaceAll('_',' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+async function writeAtomic(file, content) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  await fs.writeFile(tmp, content, 'utf8');
+  await fs.rename(tmp, file);
 }
 
 function prText(state) {
@@ -71,7 +88,12 @@ function markdown(state, status, summaryText) {
     `Planned (dry-run): ${c.planned}`,
     `Proposed in PR: ${c.proposed}`,
     `Blocked (extreme approval only): ${c.blocked}`,
-    `Remaining in queue: ${c.remaining}`, '',
+    `Remaining in queue: ${c.remaining}`,
+    `Status: ${reportStatusLabel(status, state.finishedAt)}${state.finishedAt ? ` (finished ${state.finishedAt})` : ` (updated ${state.reportUpdatedAt || now()}, watching until ${state.endTime})`}`,
+    `Runtime: ${Math.max(0, (state.finishedAt ? new Date(state.finishedAt).getTime() : Date.now()) - new Date(state.startedAt).getTime())}ms`,
+    `Success rate: ${reportSuccessRate(c) == null ? 'no tasks processed yet' : `${Math.round(reportSuccessRate(c)*100)}% (${c.solved + c.planned}/${c.totalProcessed} solved or planned)`}`,
+    `Severity: simple ${c.solved + c.planned}, complex ${c.proposed}, extreme ${c.blocked}`,
+    `Cloud sync: ${state.cloudStatus?.state || 'unknown'} (pending ${state.cloudStatus?.pending ?? 0}${state.cloudStatus?.lastSyncAt ? `, last sync ${state.cloudStatus.lastSyncAt}` : ''})`, '',
     '## Morning report',
     `- Pull request: ${prText(state)}`,
     `- Solved: ${state.completed.length ? state.completed.map((t) => `${t.from} -> ${t.to} at ${formatLocation(t)}`).join(', ') : 'none applied yet'}`,
@@ -266,6 +288,76 @@ class ContinuousRun {
     return result;
   }
 
+
+  /** One report bundle per run, regenerated after each completed task,
+   *  PR creation, heartbeat and final end. All dashboard cards read this
+   *  same bundle, so spoken/PR/status can never mix across runs. */
+  async publishReport(status = 'running', opts = {}) {
+    const c = continuousCounts(this.state);
+    const finished = Boolean(this.state.finishedAt) && status !== 'running';
+    const outcomeStatus = status === 'running'
+      ? (c.blocked > 0 ? 'blocked' : c.proposed > 0 ? 'pr_ready' : c.planned > 0 ? 'fix_pending' : 'passed')
+      : status;
+    this.state.aiStatus = this.aiStatus();
+    try { this.state.cloudStatus = await getCloudDb().statusWithQueueFile(); } catch { this.state.cloudStatus = { state: 'unknown', pending: 0 }; }
+    const spokenSummary = opts.spokenSummary || spoken(this.state, status);
+    this.state.spokenSummary = spokenSummary;
+    this.state.reportUpdatedAt = now();
+    let report = markdown(this.state, finished ? status : 'running', spokenSummary);
+    const pullRequest = this.state.pullRequest || null;
+    if (pullRequest) report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : `- PR: not created yet (branch ${pullRequest.branch})\n`}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
+    const startedMs = new Date(this.state.startedAt).getTime();
+    const elapsedMs = Math.max(0, (finished ? new Date(this.state.finishedAt).getTime() : Date.now()) - startedMs);
+    const bundle = {
+      agent: 'nightshift-continuous', runId: this.state.runId,
+      status, outcomeStatus, statusLabel: reportStatusLabel(status, this.state.finishedAt),
+      phase: finished ? 'completed' : 'running',
+      repositoryPath: this.state.repositoryPath, mode: this.state.mode,
+      startedAt: this.state.startedAt, finishedAt: finished ? this.state.finishedAt : null,
+      updatedAt: this.state.reportUpdatedAt, endTime: this.state.endTime,
+      elapsedMs, durationMs: elapsedMs, runtimeMs: elapsedMs,
+      successRate: reportSuccessRate(c),
+      severityCounts: { simple: c.solved + c.planned, complex: c.proposed, extreme: c.blocked },
+      counts: c,
+      completed: this.state.completed, planned: this.state.planned,
+      proposed: this.state.proposed || [], blocked: this.state.blocked, pullRequest,
+      queue: this.state.queue, spokenSummary, markdown: report,
+      scoutExtras: this.state.scoutExtras || null,
+      aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(),
+      cloudStatus: this.state.cloudStatus,
+      baseBranch: this.state.baseBranch || null, lastRemoteHead: this.state.sync?.lastRemoteHead || null,
+      logPath: safeJoinInside(this.runDir, 'events.jsonl'),
+      checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'),
+      reportPath: safeJoinInside(this.runDir, 'report.md'),
+      summary: {
+        missingCommands: [...(this.state.proposed || []), ...this.state.blocked].map((t) => t.command),
+        safeAutoFix: c.solved + c.planned, proposeInPr: c.proposed,
+        extremeHumanApproval: c.blocked, needsHuman: c.blocked,
+        plannedChanges: c.planned, appliedChanges: c.solved,
+        sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0,
+        brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0,
+        projectIssues: this.state.scoutExtras?.counts?.projectIssues || 0,
+        linksChecked: this.state.scoutExtras?.counts?.linksChecked || 0
+      },
+      timeline: ['scout', 'triager', 'fixer', 'verifier', 'reporter'].map((agent) => ({
+        agent, status: finished ? (status === 'passed' ? 'completed' : agent === 'reporter' ? status : 'completed') : 'running',
+        summary: agent === 'reporter' ? (finished ? 'Continuous report generated.' : 'Report updates after each completed task.') : `${agent} worked in continuous queue.`
+      })),
+      results: {
+        scout: { status: 'completed' }, triager: { status: 'completed' },
+        fixer: { status: c.solved ? 'completed' : c.planned ? 'dry_run' : 'no_action' },
+        verifier: { status: outcomeStatus }, reporter: { status }
+      },
+      ...(opts.error ? { error: opts.error } : {})
+    };
+    await writeAtomic(safeJoinInside(this.runDir, 'report.md'), report);
+    await writeAtomic(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(bundle, null, 2));
+    await writeAtomic(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(bundle, null, 2));
+    queueCloudResult(bundle);
+    await this.checkpoint();
+    return bundle;
+  }
+
   /** Commit + push PR branch and create/update the PR by itself. */
   async publishPr(force = false, opts = {}) {
     if (!this.state.createPr || !this.state.prContext?.ok) return this.state.pullRequest || null;
@@ -321,6 +413,7 @@ class ContinuousRun {
       summary: pullRequest.status === 'pr_updated' ? `Pull request updated: ${pullRequest.prUrl || pullRequest.branch}`
         : pullRequest.prUrl ? `Pull request created: ${pullRequest.prUrl}`
         : `PR branch ${pullRequest.branch}: ${pullRequest.status}. ${pullRequest.command || pullRequest.message || ''}` });
+    await this.publishReport(this.state.finishedAt ? status : 'running', this.state.finishedAt ? { spokenSummary: summaryText } : {});
     return pullRequest;
   }
 
@@ -384,6 +477,7 @@ class ContinuousRun {
       await this.think('scout', `New SonarQube/broken-link/project findings (${fresh.length}) are propose_in_pr only. Explain them simply with file:line for Triager/Reporter; never invent a fix, version, or secret.`,
         { findings: fresh });
       await this.emit('task_proposed', { agent: 'reporter', status: 'pr_ready', summary: `${fresh.length} SonarQube/link/project finding(s) proposed in PR for maintainer review.`, decision: 'accepted', fromAgent: 'scout', toAgent: 'reporter' });
+      await this.publishReport('running');
     }
     return extras;
   }
@@ -464,7 +558,7 @@ class ContinuousRun {
             await this.emit('task_blocked', { agent: 'fixer', status: 'blocked', command: task.command, task, durationMs: Date.now() - started, summary: `${task.command} blocked: ${fix.reason}`, decision: 'rejected', fromAgent: 'fixer', toAgent: 'human' });
           }
         }
-        await this.checkpoint();
+        await this.publishReport('running');
         if (this.options.stopAfterTasks && this.tasksThisSession >= this.options.stopAfterTasks) {
           this.state.status = 'interrupted';
           return 'interrupted';
@@ -507,6 +601,7 @@ class ContinuousRun {
             const scout = await scoutRepository(this.state.repositoryPath);
             const missing = scout.missingCommands || [];
             await this.emit('heartbeat', { agent: 'scout', status: 'watching', summary: this.state.paused ? 'Paused. Heartbeat alive; solving and sync held until Resume.' : `Scout rescanned README and package.json: ${missing.length} missing command(s)${missing.length ? ' (' + missing.join(', ') + ')' : ', repo clean'}. Watching for changes, solving immediately when found.` });
+            await this.publishReport('running');
             const processedCmds = new Set(this.state.processedKeys.map((k) => k.split(':')[0]));
             if (!this.state.paused && missing.some((c) => !processedCmds.has(c))) finish('heartbeat found new task');
           })().catch(() => {});
@@ -598,8 +693,10 @@ class ContinuousRun {
       }
       await this.syncCheck();
       await this.refreshExtras();
+      await this.publishReport('running');
       let result = await this.solvePhase();
       await this.publishPr();
+      await this.publishReport('running'); // initial queue complete
       if (result !== 'interrupted') result = await this.watchPhase();
       const c = continuousCounts(this.state);
       const status = result === 'stopped' ? 'stopped'
@@ -620,44 +717,7 @@ class ContinuousRun {
         await this.ensurePrBranch();
         pullRequest = await this.publishPr(true, { skipReporter: true }) || pullRequest;
       }
-      // Report generated after PR publish, so the PR link is real, never a placeholder.
-      let report = markdown(this.state, status, spokenSummary);
-      if (pullRequest) report += `\n## Pull request\n- Branch: ${pullRequest.branch}\n- Status: ${pullRequest.status}\n${pullRequest.prUrl ? `- PR: ${pullRequest.prUrl}\n` : `- PR: not created yet (branch ${pullRequest.branch})\n`}${pullRequest.command ? `- Finish with: \`${pullRequest.command}\`\n` : ''}`;
-      await fs.mkdir(this.runDir, { recursive: true });
-      await fs.writeFile(safeJoinInside(this.runDir, 'report.md'), report, 'utf8');
-      const finalResult = {
-        agent: 'nightshift-continuous', runId: this.state.runId, status,
-        repositoryPath: this.state.repositoryPath, mode: this.state.mode,
-        startedAt: this.state.startedAt, finishedAt: this.state.finishedAt,
-        endTime: this.state.endTime, counts: c,
-        completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked, pullRequest,
-        queue: this.state.queue, spokenSummary, markdown: report, scoutExtras: this.state.scoutExtras || null, aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(), baseBranch: this.state.baseBranch || null, lastRemoteHead: this.state.sync?.lastRemoteHead || null,
-        logPath: safeJoinInside(this.runDir, 'events.jsonl'),
-        checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'),
-        summary: {
-          missingCommands: [...(this.state.proposed || []), ...this.state.blocked].map((t) => t.command),
-          safeAutoFix: c.solved + c.planned, proposeInPr: c.proposed,
-          extremeHumanApproval: c.blocked, needsHuman: c.blocked,
-          plannedChanges: c.planned, appliedChanges: c.solved,
-          sonarIssues: this.state.scoutExtras?.counts?.sonarIssues || 0,
-          brokenLinks: this.state.scoutExtras?.counts?.brokenLinks || 0,
-          projectIssues: this.state.scoutExtras?.counts?.projectIssues || 0,
-          linksChecked: this.state.scoutExtras?.counts?.linksChecked || 0
-        },
-        timeline: ['scout', 'triager', 'fixer', 'verifier', 'reporter'].map((agent) => ({
-          agent, status: status === 'passed' ? 'completed' : agent === 'reporter' ? status : 'completed',
-          summary: agent === 'reporter' ? 'Continuous report generated.' : `${agent} worked in continuous queue.`
-        })),
-        results: {
-          scout: { status: 'completed' }, triager: { status: 'completed' },
-          fixer: { status: c.solved ? 'completed' : c.planned ? 'dry_run' : 'no_action' },
-          verifier: { status }, reporter: { status }
-        }
-      };
-      await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
-      await fs.mkdir(this.logsDir, { recursive: true });
-      await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(finalResult, null, 2), 'utf8');
-      queueCloudResult(finalResult);
+      const finalResult = await this.publishReport(status, { spokenSummary });
       await this.emit(status === 'interrupted' ? 'run_interrupted' : status === 'stopped' ? 'run_stopped' : 'run_completed', { agent: 'reporter', status, summary: `Continuous mode ${status}. Solved ${c.solved}, planned ${c.planned}, proposed ${c.proposed}, blocked ${c.blocked}, remaining ${c.remaining}.`, decision: status === 'blocked' ? 'rerouted' : 'accepted', fromAgent: 'verifier', toAgent: status === 'blocked' ? 'human' : 'reporter' });
       await this.checkpoint();
       return finalResult;
@@ -668,18 +728,8 @@ class ContinuousRun {
       this.state.aiStatus = this.aiStatus();
       try {
         const summaryText = aiFailed ? `AI FAILED. Task blocked, not solved. ${this.aiStatus().lastError || err.message}` : spoken(this.state, 'failed');
-        const report = markdown(this.state, this.state.status, summaryText);
-        await fs.mkdir(this.runDir, { recursive: true });
-        await fs.writeFile(safeJoinInside(this.runDir, 'report.md'), report, 'utf8');
-        const failResult = { agent: 'nightshift-continuous', runId: this.state.runId, status: this.state.status, ai_status: this.aiStatus().ai_status,
-          repositoryPath: this.state.repositoryPath, mode: this.state.mode, startedAt: this.state.startedAt, finishedAt: this.state.finishedAt,
-          counts: continuousCounts(this.state), completed: this.state.completed, planned: this.state.planned, proposed: this.state.proposed || [], blocked: this.state.blocked,
-          queue: this.state.queue, spokenSummary: summaryText, markdown: report, aiThoughts: this.state.aiThoughts || [], aiStatus: this.aiStatus(),
-          logPath: safeJoinInside(this.runDir, 'events.jsonl'), checkpointPath: safeJoinInside(this.runDir, 'checkpoint.json'), error: err.message };
-        await fs.writeFile(safeJoinInside(this.runDir, 'result.json'), JSON.stringify(failResult, null, 2), 'utf8');
-        await fs.mkdir(this.logsDir, { recursive: true });
-        await fs.writeFile(safeJoinInside(this.logsDir, 'latest-result.json'), JSON.stringify(failResult, null, 2), 'utf8');
-        queueCloudResult(failResult);
+        const failResult = await this.publishReport(this.state.status, { spokenSummary: summaryText, error: err.message });
+        failResult.ai_status = this.aiStatus().ai_status;
         await this.emit('run_failed', { status: this.state.status, summary: aiFailed ? `AI FAILED - task blocked, not solved: ${err.message}` : `Continuous mode failed: ${err.message}`, error: err.message });
         if (aiFailed) { await this.checkpoint(); return failResult; }
       } catch { /* keep original error */ }
